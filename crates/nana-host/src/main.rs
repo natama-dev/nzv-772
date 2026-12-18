@@ -13,6 +13,7 @@ async fn main() -> ExitCode {
         Some("library-status") => library_status(),
         Some("library-add") => library_add(args.get(2), args.get(3)),
         Some("youtube-key") => youtube_key(args.get(2)),
+        Some("fcm-key") => fcm_key(args.get(2)),
         _ => serve().await,
     }
 }
@@ -199,6 +200,54 @@ fn youtube_key(action: Option<&String>) -> ExitCode {
         }
         _ => {
             eprintln!("usage: nana-host youtube-key <set|status>");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn fcm_key(action: Option<&String>) -> ExitCode {
+    let state = match open_state() {
+        Ok(state) => state,
+        Err(message) => {
+            eprintln!("{}", message);
+            return ExitCode::FAILURE;
+        }
+    };
+    match action.map(String::as_str) {
+        Some("set") => {
+            let mut input = String::new();
+            use std::io::Read;
+            if std::io::stdin().read_to_string(&mut input).is_err() {
+                eprintln!("could not read service account from stdin");
+                return ExitCode::FAILURE;
+            }
+            if state.set_fcm_service_account(&input) {
+                println!("fcm service account stored");
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("invalid fcm service account");
+                ExitCode::FAILURE
+            }
+        }
+        Some("status") => {
+            if state.fcm_configured() {
+                println!("configured");
+            } else {
+                println!("not configured");
+            }
+            ExitCode::SUCCESS
+        }
+        Some("clear") => {
+            if state.clear_fcm_service_account() {
+                println!("fcm service account removed");
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("fcm service account removal failed");
+                ExitCode::FAILURE
+            }
+        }
+        _ => {
+            eprintln!("usage: nana-host fcm-key <set|status|clear>");
             ExitCode::FAILURE
         }
     }

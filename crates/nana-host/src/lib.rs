@@ -1,3 +1,4 @@
+pub mod fcm;
 pub mod library;
 pub mod youtube;
 
@@ -28,6 +29,7 @@ use nana_core::{
     normalize_username,
     sync::{valid_blob_id, MAX_BLOBS_PER_RECIPIENT, MAX_BLOB_BYTES},
     to_hex, valid_display_name, valid_pairing_code, valid_password,
+    fcm::FcmRegisterRequest,
     youtube::{
         youtube_error_body, YoutubeResolveRequest, YoutubeResolveResponse, YoutubeSearchRequest,
     },
@@ -68,6 +70,7 @@ pub struct HostConfig {
     pub media_rate_limit_max: u32,
     pub media_session_ttl_secs: u64,
     pub youtube: youtube::YoutubeConfig,
+    pub fcm: fcm::FcmConfig,
 }
 
 impl Default for HostConfig {
@@ -87,6 +90,7 @@ impl Default for HostConfig {
             media_rate_limit_max: 1_200,
             media_session_ttl_secs: MEDIA_SESSION_TTL_SECS,
             youtube: youtube::YoutubeConfig::default(),
+            fcm: fcm::FcmConfig::default(),
         }
     }
 }
@@ -191,6 +195,11 @@ pub struct HostState {
     youtube_key: Mutex<Option<String>>,
     youtube_key_path: Option<PathBuf>,
     youtube_http: reqwest::Client,
+    fcm_account: Mutex<Option<fcm::ServiceAccount>>,
+    fcm_service_account_path: Option<PathBuf>,
+    fcm_token: Mutex<Option<fcm::CachedToken>>,
+    fcm_last_push: Mutex<HashMap<String, i64>>,
+    fcm_http: reqwest::Client,
 }
 
 impl HostState {
@@ -201,19 +210,24 @@ impl HostState {
             .parent()
             .map(|parent| parent.join("youtube-api-key"))
             .or_else(|| Some(PathBuf::from("youtube-api-key")));
-        Self::from_connection(connection, config, key_path)
+        let fcm_path = std::path::Path::new(path)
+            .parent()
+            .map(|parent| parent.join("fcm-service-account.json"))
+            .or_else(|| Some(PathBuf::from("fcm-service-account.json")));
+        Self::from_connection(connection, config, key_path, fcm_path)
     }
 
     pub fn in_memory(config: HostConfig) -> Result<Self, HostError> {
         let connection = Connection::open_in_memory()
             .map_err(|error| HostError::Database(error.to_string()))?;
-        Self::from_connection(connection, config, None)
+        Self::from_connection(connection, config, None, None)
     }
 
     fn from_connection(
         connection: Connection,
         config: HostConfig,
         youtube_key_path: Option<PathBuf>,
+        fcm_service_account_path: Option<PathBuf>,
     ) -> Result<Self, HostError> {
         let db_error = |error: rusqlite::Error| HostError::Database(error.to_string());
         connection
@@ -326,6 +340,13 @@ impl HostState {
                     day TEXT PRIMARY KEY,
                     search_calls INTEGER NOT NULL DEFAULT 0,
                     units INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS fcm_registrations (
+                    account_id INTEGER NOT NULL REFERENCES accounts(id),
+                    public_key BLOB NOT NULL,
+                    fid TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (account_id, public_key)
                 );",
             )
             .map_err(db_error)?;
@@ -360,6 +381,8 @@ impl HostState {
             &config.youtube.api_key,
             youtube_key_path.as_deref(),
         );
+        let fcm_account =
+            fcm::load_service_account(&config.fcm, fcm_service_account_path.as_deref());
         Ok(Self {
             db: Mutex::new(connection),
             config,
@@ -373,6 +396,11 @@ impl HostState {
             youtube_key: Mutex::new(youtube_key),
             youtube_key_path,
             youtube_http: reqwest::Client::new(),
+            fcm_account: Mutex::new(fcm_account),
+            fcm_service_account_path,
+            fcm_token: Mutex::new(None),
+            fcm_last_push: Mutex::new(HashMap::new()),
+            fcm_http: reqwest::Client::new(),
         })
     }
 
@@ -682,6 +710,10 @@ impl HostState {
                     params![now, account_id],
                 );
                 let _ = db.execute(
+                    "DELETE FROM fcm_registrations WHERE account_id = ?1",
+                    params![account_id],
+                );
+                let _ = db.execute(
                     "UPDATE accounts SET display_name = ?1 WHERE id = ?2",
                     params![request.display_name.trim(), account_id],
                 );
@@ -836,12 +868,21 @@ impl HostState {
         }
     }
 
-    fn touch_last_seen(&self, account_id: i64) {
+    fn touch_last_seen(&self, account_id: i64) -> bool {
+        let now = now_ms();
         let db = self.lock_db();
+        let previous = db
+            .query_row(
+                "SELECT last_seen_ms FROM accounts WHERE id = ?1",
+                params![account_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
         let _ = db.execute(
             "UPDATE accounts SET last_seen_ms = ?1 WHERE id = ?2",
-            params![now_ms(), account_id],
+            params![now, account_id],
         );
+        previous <= 0 || now - previous > self.config.presence_window_secs as i64 * 1000
     }
 
     fn partner_last_seen_ms(&self, account_id: i64) -> Option<i64> {
@@ -1489,6 +1530,11 @@ pub fn build_router(state: Arc<HostState>) -> Router {
         .route("/youtube/search", post(youtube_search))
         .route("/youtube/resolve", post(youtube_resolve))
         .route("/youtube/status", get(youtube_status))
+        .route(
+            "/fcm/register",
+            post(fcm_register).delete(fcm_unregister),
+        )
+        .route("/fcm/status", get(fcm_status))
         .fallback(generic_fallback)
         .method_not_allowed_fallback(generic_fallback)
         .with_state(state)
@@ -1956,6 +2002,13 @@ async fn mls_send(State(state): State<Arc<HostState>>, headers: HeaderMap, body:
     if !stored {
         return generic_error();
     }
+    drop(db);
+    {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            state.notify_mls_queued(partner_id).await;
+        });
+    }
     Json(StatusResponse {
         status: "ok".to_string(),
     })
@@ -2396,6 +2449,49 @@ async fn youtube_status(State(state): State<Arc<HostState>>, headers: HeaderMap)
     Json(state.youtube_status()).into_response()
 }
 
+async fn fcm_register(
+    State(state): State<Arc<HostState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (account_id, public_key) = match account_session(&state, &headers) {
+        Some(found) => found,
+        None => return generic_error(),
+    };
+    let request: FcmRegisterRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => return generic_error(),
+    };
+    if !state.register_fcm_fid(account_id, &public_key, &request.fid) {
+        return generic_error();
+    }
+    Json(StatusResponse {
+        status: "ok".to_string(),
+    })
+    .into_response()
+}
+
+async fn fcm_unregister(State(state): State<Arc<HostState>>, headers: HeaderMap) -> Response {
+    let (account_id, public_key) = match account_session(&state, &headers) {
+        Some(found) => found,
+        None => return generic_error(),
+    };
+    if !state.unregister_fcm_fid(account_id, &public_key) {
+        return generic_error();
+    }
+    Json(StatusResponse {
+        status: "ok".to_string(),
+    })
+    .into_response()
+}
+
+async fn fcm_status(State(state): State<Arc<HostState>>, headers: HeaderMap) -> Response {
+    if account_session(&state, &headers).is_none() {
+        return generic_error();
+    }
+    Json(state.fcm_status()).into_response()
+}
+
 async fn generic_fallback() -> Response {
     generic_error()
 }
@@ -2415,13 +2511,21 @@ fn session_from_headers(state: &HostState, headers: &HeaderMap) -> Option<Sessio
     state.session_info(&token_hash)
 }
 
-fn account_session(state: &HostState, headers: &HeaderMap) -> Option<(i64, Vec<u8>)> {
+fn account_session(state: &Arc<HostState>, headers: &HeaderMap) -> Option<(i64, Vec<u8>)> {
     let session = session_from_headers(state, headers)?;
     let account_id = session.account_id?;
     if state.device_account(&session.public_key) != Some(account_id) {
         return None;
     }
-    state.touch_last_seen(account_id);
+    let was_offline = state.touch_last_seen(account_id);
+    if was_offline {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let state = Arc::clone(state);
+            handle.spawn(async move {
+                state.notify_presence_online(account_id).await;
+            });
+        }
+    }
     Some((account_id, session.public_key))
 }
 

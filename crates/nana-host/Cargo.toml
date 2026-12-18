@@ -16,6 +16,7 @@ sha2.workspace = true
 nana-core.workspace = true
 argon2.workspace = true
 reqwest.workspace = true
+rsa.workspace = true
 
 [dev-dependencies]
 nana-client = { path = "../nana-client" }

@@ -761,6 +761,51 @@ impl NanaClient {
         serde_json::from_str(&text).map_err(|error| YoutubeError::Protocol(error.to_string()))
     }
 
+    pub async fn fcm_register(
+        &self,
+        session: &AccountSession,
+        fid: &str,
+    ) -> Result<(), ClientError> {
+        let request = nana_core::fcm::FcmRegisterRequest {
+            fid: fid.to_string(),
+        };
+        let body = serde_json::to_string(&request)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        let (status, _) = self
+            .post_authed_raw("/fcm/register", Some(&session.token), &body)
+            .await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        Ok(())
+    }
+
+    pub async fn fcm_unregister(&self, session: &AccountSession) -> Result<(), ClientError> {
+        let url = format!("{}/fcm/register", self.base_url);
+        let response = self
+            .http
+            .delete(&url)
+            .header("Authorization", format!("Bearer {}", session.token))
+            .send()
+            .await
+            .map_err(|error| ClientError::Transport(error.to_string()))?;
+        if response.status().as_u16() != 200 {
+            return Err(ClientError::Rejected);
+        }
+        Ok(())
+    }
+
+    pub async fn fcm_status(
+        &self,
+        session: &AccountSession,
+    ) -> Result<nana_core::fcm::FcmStatusResponse, ClientError> {
+        let (status, text) = self.get_authed_raw("/fcm/status", &session.token).await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        serde_json::from_str(&text).map_err(|error| ClientError::Protocol(error.to_string()))
+    }
+
     pub async fn get_bytes_authed(
         &self,
         path: &str,
