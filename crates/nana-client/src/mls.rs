@@ -1,7 +1,45 @@
+use crate::storage::SqliteStorage;
 use nana_core::MEDIA_EXPORTER_LABEL;
 use openmls::prelude::{tls_codec::*, *};
 use openmls_basic_credential::SignatureKeyPair;
-use openmls_rust_crypto::OpenMlsRustCrypto;
+use openmls_rust_crypto::RustCrypto;
+use openmls_traits::OpenMlsProvider;
+
+pub struct NanaProvider {
+    crypto: RustCrypto,
+    storage: SqliteStorage,
+}
+
+impl NanaProvider {
+    pub fn new(storage: SqliteStorage) -> Self {
+        Self {
+            crypto: RustCrypto::default(),
+            storage,
+        }
+    }
+
+    pub fn storage(&self) -> &SqliteStorage {
+        &self.storage
+    }
+}
+
+impl OpenMlsProvider for NanaProvider {
+    type CryptoProvider = RustCrypto;
+    type RandProvider = RustCrypto;
+    type StorageProvider = SqliteStorage;
+
+    fn storage(&self) -> &Self::StorageProvider {
+        &self.storage
+    }
+
+    fn crypto(&self) -> &Self::CryptoProvider {
+        &self.crypto
+    }
+
+    fn rand(&self) -> &Self::RandProvider {
+        &self.crypto
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MlsReceived {
@@ -10,8 +48,11 @@ pub enum MlsReceived {
     Other,
 }
 
+const SIGNER_PUBLIC_KEY_META: &str = "mls_signer_public_key";
+const GROUP_ID_META: &str = "mls_group_id";
+
 pub struct MlsParty {
-    provider: OpenMlsRustCrypto,
+    provider: NanaProvider,
     signer: SignatureKeyPair,
     credential_with_key: CredentialWithKey,
     group: Option<MlsGroup>,
@@ -19,24 +60,79 @@ pub struct MlsParty {
 
 impl MlsParty {
     pub fn new(identity: &[u8]) -> Result<Self, String> {
+        let storage = SqliteStorage::in_memory().map_err(|error| error.to_string())?;
+        Self::from_storage(storage, identity)
+    }
+
+    pub fn open(path: &str, identity: &[u8]) -> Result<Self, String> {
+        let storage = SqliteStorage::open(path).map_err(|error| error.to_string())?;
+        Self::from_storage(storage, identity)
+    }
+
+    fn from_storage(storage: SqliteStorage, identity: &[u8]) -> Result<Self, String> {
         let ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
-        let provider = OpenMlsRustCrypto::default();
-        let signer = SignatureKeyPair::new(ciphersuite.signature_algorithm())
-            .map_err(|error| error.to_string())?;
-        signer
-            .store(provider.storage())
-            .map_err(|error| error.to_string())?;
+        let provider = NanaProvider::new(storage);
+        let signer = match provider
+            .storage()
+            .meta_get(SIGNER_PUBLIC_KEY_META)
+            .map_err(|error| error.to_string())?
+        {
+            Some(public_key) => SignatureKeyPair::read(
+                provider.storage(),
+                &public_key,
+                ciphersuite.signature_algorithm(),
+            )
+            .ok_or("stored signer not found")?,
+            None => {
+                let signer = SignatureKeyPair::new(ciphersuite.signature_algorithm())
+                    .map_err(|error| error.to_string())?;
+                signer
+                    .store(provider.storage())
+                    .map_err(|error| error.to_string())?;
+                provider
+                    .storage()
+                    .meta_set(SIGNER_PUBLIC_KEY_META, signer.public())
+                    .map_err(|error| error.to_string())?;
+                signer
+            }
+        };
         let credential = BasicCredential::new(identity.to_vec());
         let credential_with_key = CredentialWithKey {
             credential: credential.into(),
             signature_key: signer.public().into(),
         };
+        let group = match provider
+            .storage()
+            .meta_get(GROUP_ID_META)
+            .map_err(|error| error.to_string())?
+        {
+            Some(group_id_bytes) => {
+                let group_id = GroupId::from_slice(&group_id_bytes);
+                MlsGroup::load(provider.storage(), &group_id)
+                    .map_err(|error| error.to_string())?
+            }
+            None => None,
+        };
         Ok(Self {
             provider,
             signer,
             credential_with_key,
-            group: None,
+            group,
         })
+    }
+
+    pub fn storage(&self) -> &SqliteStorage {
+        self.provider.storage()
+    }
+
+    fn remember_group_id(&self) -> Result<(), String> {
+        if let Some(group) = &self.group {
+            self.provider
+                .storage()
+                .meta_set(GROUP_ID_META, group.group_id().as_slice())
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     pub fn create_key_package(&self) -> Result<Vec<u8>, String> {
@@ -69,7 +165,7 @@ impl MlsParty {
         )
         .map_err(|error| error.to_string())?;
         self.group = Some(group);
-        Ok(())
+        self.remember_group_id()
     }
 
     pub fn add_partner(&mut self, key_package_bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
@@ -111,7 +207,7 @@ impl MlsParty {
             .into_group(&self.provider)
             .map_err(|error| error.to_string())?;
         self.group = Some(group);
-        Ok(())
+        self.remember_group_id()
     }
 
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
@@ -149,9 +245,13 @@ impl MlsParty {
     }
 
     pub fn exporter_secret(&self, context: &[u8]) -> Result<Vec<u8>, String> {
+        self.exporter_secret_label(MEDIA_EXPORTER_LABEL, context)
+    }
+
+    pub fn exporter_secret_label(&self, label: &str, context: &[u8]) -> Result<Vec<u8>, String> {
         let group = self.group.as_ref().ok_or("group not joined")?;
         group
-            .export_secret(self.provider.crypto(), MEDIA_EXPORTER_LABEL, context, 32)
+            .export_secret(self.provider.crypto(), label, context, 32)
             .map_err(|error| error.to_string())
     }
 
@@ -187,5 +287,52 @@ mod tests {
         assert_eq!(secret_a, secret_b);
         assert_eq!(secret_a.len(), 32);
         assert_ne!(secret_a, alice.exporter_secret(b"room-2").unwrap());
+    }
+
+    #[test]
+    fn group_survives_restart_with_durable_storage() {
+        let dir = std::env::temp_dir().join(format!(
+            "nana-mls-restart-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let alice_path = dir.join("alice.db").to_string_lossy().to_string();
+        let bob_path = dir.join("bob.db").to_string_lossy().to_string();
+        let mut alice = MlsParty::open(&alice_path, b"account-1").unwrap();
+        let mut bob = MlsParty::open(&bob_path, b"account-2").unwrap();
+        let bob_package = bob.create_key_package().unwrap();
+        alice.create_group().unwrap();
+        let (welcome, _commit) = alice.add_partner(&bob_package).unwrap();
+        bob.join_group(&welcome).unwrap();
+        let before = alice.encrypt(b"before restart").unwrap();
+        assert_eq!(
+            bob.decrypt(&before).unwrap(),
+            MlsReceived::Application(b"before restart".to_vec())
+        );
+        drop(alice);
+        drop(bob);
+        let mut alice = MlsParty::open(&alice_path, b"account-1").unwrap();
+        let mut bob = MlsParty::open(&bob_path, b"account-2").unwrap();
+        assert!(alice.has_group());
+        assert!(bob.has_group());
+        let after_a = alice.encrypt(b"after restart a").unwrap();
+        assert_eq!(
+            bob.decrypt(&after_a).unwrap(),
+            MlsReceived::Application(b"after restart a".to_vec())
+        );
+        let after_b = bob.encrypt(b"after restart b").unwrap();
+        assert_eq!(
+            alice.decrypt(&after_b).unwrap(),
+            MlsReceived::Application(b"after restart b".to_vec())
+        );
+        assert_eq!(
+            alice.exporter_secret(b"room").unwrap(),
+            bob.exporter_secret(b"room").unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

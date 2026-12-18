@@ -442,6 +442,10 @@ async fn mls_roundtrip_through_host_without_plaintext_in_db() {
     assert_eq!(inbox_b.messages[0].kind, "welcome");
     let welcome_bytes = from_hex(&inbox_b.messages[0].payload_hex).unwrap();
     bob.join_group(&welcome_bytes).unwrap();
+    client
+        .mls_ack(&session_b, &[inbox_b.messages[0].id])
+        .await
+        .unwrap();
 
     let marker = b"PLAINTEXT-MARKER-nana-imut-m1-secret";
     let ciphertext_a = alice.encrypt(marker).unwrap();
@@ -454,6 +458,10 @@ async fn mls_roundtrip_through_host_without_plaintext_in_db() {
         .decrypt(&from_hex(&inbox_b.messages[0].payload_hex).unwrap())
         .unwrap();
     assert_eq!(received, MlsReceived::Application(marker.to_vec()));
+    client
+        .mls_ack(&session_b, &[inbox_b.messages[0].id])
+        .await
+        .unwrap();
 
     let reply = b"reply-marker-pudding-to-mochi";
     let ciphertext_b = bob.encrypt(reply).unwrap();
@@ -466,6 +474,10 @@ async fn mls_roundtrip_through_host_without_plaintext_in_db() {
         .decrypt(&from_hex(&inbox_a.messages[0].payload_hex).unwrap())
         .unwrap();
     assert_eq!(received, MlsReceived::Application(reply.to_vec()));
+    client
+        .mls_ack(&session_a, &[inbox_a.messages[0].id])
+        .await
+        .unwrap();
 
     assert_eq!(
         alice.exporter_secret(b"room-42").unwrap(),

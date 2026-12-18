@@ -1,13 +1,17 @@
+pub mod engine;
 pub mod mls;
 pub mod pin;
+pub mod storage;
+pub mod sync;
 
 use ed25519_dalek::{Signer, SigningKey};
 use nana_core::{
     challenge_message, from_hex, to_hex, verification_words, HandshakeRequest, HandshakeResponse,
-    KeyPackageResponse, KeyPackageUploadRequest, LoginRequest, LoginResponse, MlsInboxResponse,
-    MlsSendRequest, PairRequest, PairResponse, PartnerInfoResponse, PasswordResetCompleteRequest,
-    PinResetCompleteRequest, ProfileResponse, ProfileUpdateRequest, ResetCodeResponse,
-    VerifyRequest, VerifyResponse, PROTOCOL_VERSION, PUBLIC_KEY_LEN,
+    KeyPackageResponse, KeyPackageUploadRequest, LoginRequest, LoginResponse, MlsAckRequest,
+    MlsInboxResponse, MlsSendRequest, PairRequest, PairResponse, PartnerInfoResponse,
+    PasswordResetCompleteRequest, PinResetCompleteRequest, PresenceResponse, ProfileResponse,
+    ProfileUpdateRequest, ResetCodeResponse, TimeResponse, VerifyRequest, VerifyResponse,
+    PROTOCOL_VERSION, PUBLIC_KEY_LEN,
 };
 use std::fmt;
 
@@ -386,6 +390,91 @@ impl NanaClient {
             return Err(ClientError::Rejected);
         }
         serde_json::from_str(&text).map_err(|error| ClientError::Protocol(error.to_string()))
+    }
+
+    pub async fn mls_ack(
+        &self,
+        session: &AccountSession,
+        ids: &[i64],
+    ) -> Result<(), ClientError> {
+        let request = MlsAckRequest { ids: ids.to_vec() };
+        let body = serde_json::to_string(&request)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        let (status, _) = self
+            .post_authed_raw("/mls/ack", Some(&session.token), &body)
+            .await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        Ok(())
+    }
+
+    pub async fn time(&self, session: &AccountSession) -> Result<TimeResponse, ClientError> {
+        let (status, text) = self.get_authed_raw("/time", &session.token).await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        serde_json::from_str(&text).map_err(|error| ClientError::Protocol(error.to_string()))
+    }
+
+    pub async fn presence(
+        &self,
+        session: &AccountSession,
+    ) -> Result<PresenceResponse, ClientError> {
+        let (status, text) = self.get_authed_raw("/presence", &session.token).await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        serde_json::from_str(&text).map_err(|error| ClientError::Protocol(error.to_string()))
+    }
+
+    pub async fn upload_blob(
+        &self,
+        session: &AccountSession,
+        blob_id: &str,
+        bytes: &[u8],
+    ) -> Result<(), ClientError> {
+        let url = format!("{}/blob/{}", self.base_url, blob_id);
+        let response = self
+            .http
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", session.token))
+            .header("Content-Type", "application/octet-stream")
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .map_err(|error| ClientError::Transport(error.to_string()))?;
+        if response.status().as_u16() != 200 {
+            return Err(ClientError::Rejected);
+        }
+        Ok(())
+    }
+
+    pub async fn download_blob(
+        &self,
+        session: &AccountSession,
+        blob_id: &str,
+    ) -> Result<Vec<u8>, ClientError> {
+        let url = format!("{}/blob/{}", self.base_url, blob_id);
+        let response = self
+            .http
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", session.token))
+            .send()
+            .await
+            .map_err(|error| ClientError::Transport(error.to_string()))?;
+        if response.status().as_u16() != 200 {
+            return Err(ClientError::Rejected);
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| ClientError::Transport(error.to_string()))?;
+        Ok(bytes.to_vec())
+    }
+
+    pub fn set_base_url(&mut self, base_url: &str) {
+        self.base_url = base_url.trim_end_matches('/').to_string();
     }
 
     pub async fn handshake_raw(
