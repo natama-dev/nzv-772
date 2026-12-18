@@ -1,0 +1,3 @@
+-keep class com.nanaimut.bgt.** { *; }
+-keep class androidx.media3.** { *; }
+-dontwarn androidx.media3.**

@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "1045781718698",
+    "project_id": "nana-imut-37a2b",
+    "storage_bucket": "nana-imut-37a2b.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1045781718698:android:ddd1a87847696c278bd2d3",
+        "android_client_info": {
+          "package_name": "com.nanaimut.bgt"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAZI7UCziGGyUudO4gngfUwLPTJ7h9Zzzo"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
