@@ -1,5 +1,6 @@
 pub mod media;
 pub mod sync;
+pub mod youtube;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

@@ -17,8 +17,17 @@ pub const BLOB_ID_HEX_LEN: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ItemKind {
-    Local { file_id: String },
-    Youtube { video_id: String },
+    Local {
+        file_id: String,
+    },
+    Youtube {
+        video_id: String,
+        channel_title: String,
+        thumbnail_url: String,
+        embeddable: bool,
+        region_blocked: bool,
+        is_live: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +86,11 @@ pub enum SyncBody {
     },
     SkipDecline {
         request_id: String,
+    },
+    ItemEnded {
+        session_id: String,
+        item_id: String,
+        ended_seq: u64,
     },
     Reaction {
         emote: String,
@@ -149,8 +163,27 @@ pub fn valid_sync_body(body: &SyncBody) -> bool {
                 }
         }
         SyncBody::QueueAdd { item } => {
-            !item.item_id.is_empty() && item.title.len() <= MAX_TITLE_BYTES
+            !item.item_id.is_empty()
+                && item.title.len() <= MAX_TITLE_BYTES
+                && item
+                    .duration_ms
+                    .map(|duration| duration >= 0)
+                    .unwrap_or(true)
+                && match &item.kind {
+                    ItemKind::Local { file_id } => crate::media::valid_file_id(file_id),
+                    ItemKind::Youtube {
+                        video_id,
+                        channel_title,
+                        thumbnail_url,
+                        ..
+                    } => {
+                        crate::youtube::valid_youtube_video_id(video_id)
+                            && channel_title.len() <= crate::youtube::MAX_YOUTUBE_CHANNEL_BYTES
+                            && thumbnail_url.len() <= crate::youtube::MAX_YOUTUBE_THUMBNAIL_BYTES
+                    }
+                }
         }
+        SyncBody::ItemEnded { item_id, .. } => !item_id.is_empty(),
         SyncBody::PlaybackState {
             position_ms,
             rate_milli,
@@ -200,6 +233,12 @@ mod tests {
                     item_id: "item-1".to_string(),
                     kind: ItemKind::Youtube {
                         video_id: "dQw4w9WgXcQ".to_string(),
+                        channel_title: "Channel".to_string(),
+                        thumbnail_url: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+                            .to_string(),
+                        embeddable: true,
+                        region_blocked: false,
+                        is_live: false,
                     },
                     title: "Song".to_string(),
                     duration_ms: Some(213_000),
@@ -225,6 +264,11 @@ mod tests {
             },
             SyncBody::SkipDecline {
                 request_id: "skip-1-3".to_string(),
+            },
+            SyncBody::ItemEnded {
+                session_id: "s1".to_string(),
+                item_id: "item-1".to_string(),
+                ended_seq: 17,
             },
             SyncBody::Reaction {
                 emote: "🥰".to_string(),
@@ -292,5 +336,34 @@ mod tests {
         }));
         assert!(valid_blob_id("0123456789abcdef0123456789abcdef"));
         assert!(!valid_blob_id("xyz"));
+        let youtube_item = |video_id: &str, thumbnail_url: String| QueueItem {
+            item_id: "item-yt".to_string(),
+            kind: ItemKind::Youtube {
+                video_id: video_id.to_string(),
+                channel_title: "Channel".to_string(),
+                thumbnail_url,
+                embeddable: true,
+                region_blocked: false,
+                is_live: false,
+            },
+            title: "Song".to_string(),
+            duration_ms: Some(213_000),
+            order_key: 1,
+            order_version: (1, 1),
+        };
+        assert!(valid_sync_body(&SyncBody::QueueAdd {
+            item: youtube_item("dQw4w9WgXcQ", "https://example.test/t.jpg".to_string()),
+        }));
+        assert!(!valid_sync_body(&SyncBody::QueueAdd {
+            item: youtube_item("bad id!", "https://example.test/t.jpg".to_string()),
+        }));
+        assert!(!valid_sync_body(&SyncBody::QueueAdd {
+            item: youtube_item("dQw4w9WgXcQ", "x".repeat(2_048)),
+        }));
+        assert!(!valid_sync_body(&SyncBody::ItemEnded {
+            session_id: "s".to_string(),
+            item_id: String::new(),
+            ended_seq: 1,
+        }));
     }
 }
