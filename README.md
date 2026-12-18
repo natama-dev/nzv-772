@@ -299,3 +299,142 @@ job loudly; on manual dispatch it is skipped with a notice.
   unproven until the service account is imported on a real host and
   the signed APKs run on the two phones.
 
+## Milestone M5 scope (Workstream B: host apps and packaging)
+
+Workstream B turns the host into two installable apps with a German
+user interface and no language switch: the Windows Nana Host tray app
+and the Android host APK (`com.nanaimut.host`). Both embed the
+`nana-host` library through one shared Dioxus UI
+(`apps/nana-host-app`), so every host function behaves identically.
+
+### Host runtime (`nana-host` library)
+
+- `runtime::HostRuntime` owns the server lifecycle for the apps:
+  start binds `127.0.0.1:8788` (`NANA_BIND`), spawns the axum router
+  with graceful shutdown, and starts `cloudflared tunnel run` as a
+  child process when a tunnel token is stored. The token travels in
+  the `TUNNEL_TOKEN` environment variable, never in argv. Stop sends
+  the shutdown signal and kills the cloudflared child.
+- One-host guard: before starting, the runtime probes
+  `https://6gs819xgsurr3.ouralink.cloud/health`
+  (`NANA_PUBLIC_BASE_URL`). The host health endpoint answers with an
+  `x-nana-imut-host: 1` header next to `{"status":"ok"}`. A 200
+  answer with that fingerprint means another Nana Host is running:
+  start is refused and the UI shows the German warning with a
+  "Trotzdem starten" override checkbox. A tunnel error (non-200)
+  means the other host is off and start proceeds; an unreachable or
+  foreign answer warns but allows the start.
+- Idle auto-stop: every account-authenticated request (and device
+  ping) refreshes the host activity timestamp. The runtime watcher
+  stops the server and tunnel after `idle_timeout_secs` (30 minutes
+  by default) without activity while no media session is active.
+  Starting the server resets the idle baseline.
+- Lid-closed behavior: while a session is active (media session, or
+  an account seen within five minutes) the Windows host holds
+  `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED |
+  ES_AWAYMODE_REQUIRED)` so the laptop keeps serving with the lid
+  closed; the hold is released when the session ends or the server
+  stops. First-run setup also applies the AC lid policy
+  (`powercfg /SETACVALUEINDEX SCHEME_CURRENT SUB_BUTTONS LIDACTION 0`
+  plus `/SETACTIVE`), which the installer sets as well.
+- Host-local status for the UI comes from
+  `HostState::host_status()`: accounts (count and summaries with
+  online state), paired devices, session activity, folder and video
+  count, YouTube/FCM/tunnel configuration, pairing-window remaining
+  seconds, and update availability. The tunnel token is stored as
+  `tunnel-token` next to the host database with `0600` permissions
+  (CLI: `nana-host tunnel-token set|status|clear`). The Firebase
+  service account uses Workstream C's storage API
+  (`fcm-service-account.json` next to the database, `0600`); the
+  host UI imports it through `set_fcm_service_account`.
+- `strings::STRINGS_DE` is the single German string table for the
+  whole host surface (90 entries). The UI renders text only from
+  this table; tests assert completeness, key phrases, and that no
+  English UI text leaks into the table or the app sources.
+
+### Update serving
+
+- `GET /update/manifest` (account-gated) returns
+  `{version, apps: [{app, version, sha256, size_bytes}]}` for the
+  APKs present in the update directory. `GET /update/apk/{app}`
+  serves `nana` or `nana-host` with single-range support (206),
+  `ETag` carrying the SHA-256, and the generic 403 for
+  unauthenticated, device-only, unknown-app, and missing-file cases.
+- Placement: put `nana.apk` (phone app) and `nana-host.apk` (host
+  app) into the update directory — `updates/` inside the host data
+  directory by default, or `NANA_UPDATE_DIR`. An optional
+  `nana.version` / `nana-host.version` text file overrides that
+  app's version string; otherwise the host version applies. Hashes
+  are cached by file size and mtime, so replacing an APK refreshes
+  the manifest. CLI: `nana-host update-status` prints the manifest.
+
+### Windows Nana Host
+
+- Dioxus desktop tray app: closing the window hides it to the tray;
+  the tray menu offers Öffnen, Server starten, Server stoppen, and
+  Beenden. The window shows server/tunnel/folder/device/account/
+  session status, start/stop with the one-host override, the pairing
+  code with countdown, accounts with partner password reset, the
+  video list with thumbnails, add-video via file dialog with
+  move/copy into the video folder, and settings for the tunnel
+  token, YouTube API key, and Firebase service account import.
+- Data lives under `%LOCALAPPDATA%\NanaHost` (`NANA_DATA_DIR`
+  overrides): database, secrets, cache, and the `updates` folder.
+  Videos live in `C:\nanaimut`.
+- Packaging is direct NSIS (`packaging/windows/nana-host.nsi`,
+  makensis in CI) rather than cargo-packager, because the installer
+  must create `C:\nanaimut`, set the AC lid policy, and lay out the
+  bundled binaries exactly. The CI `windows-installer` job
+  downloads cloudflared 2026.12.2 (SHA-256 pinned), downloads the
+  ffmpeg 9.1 LGPL win64 build (SHA-256 verified against the GitHub
+  release asset digest, version asserted, encoder probe recorded:
+  `libopenh264` when present, otherwise the documented `mpeg4`
+  fallback), builds `NanaHost.exe` and `nana-host.exe`, and produces
+  `NanaHost-Setup.exe`. The installer is German, installs to
+  Program Files, creates shortcuts, and its uninstaller leaves
+  `C:\nanaimut` and the data directory untouched.
+
+### Android host
+
+- Same Dioxus UI over the mobile renderer. The host core runs
+  in-process; a foreground service (`dataSync` type, partial wake
+  lock, German notification) keeps the server alive while it runs,
+  and the settings screen offers the battery-optimization exemption
+  request with its current state.
+- Videos live in the app-specific external directory
+  (`Android/data/com.nanaimut.host/files/nanaimut`). Adding a video
+  uses the system document picker (SAF): the picked file is copied
+  into the app cache with a persistable grant, thumbnailed through
+  `MediaMetadataRetriever`, then moved or copied into the video
+  folder; move additionally deletes the original through
+  `DocumentsContract` when the grant allows it.
+- cloudflared ships as `libcloudflared.so` in `jniLibs/arm64-v8a`,
+  cross-compiled in CI from the official source at tag 2026.12.2
+  (`GOOS=android GOARCH=arm64`); the app extracts it with the native
+  libraries and executes it from the native library directory.
+- Android has no bundled ffmpeg in this milestone: compatible
+  H.264/AAC MP4 files stream as originals, thumbnails in the host UI
+  come from `MediaMetadataRetriever`, and transcoding plus
+  client-side library thumbnails need the Windows host (or a future
+  Android ffmpeg bundle). The host reports this honestly through
+  the existing manifest transcode states.
+
+### M5 Workstream B provisional choices and unproven areas
+
+- Dioxus pin: the CLI is 0.7.12 (`dx 0.7.12` in CI) while the
+  published `dioxus` crates top out at 0.7.10 on the 0.7 line, so
+  the apps pin `dioxus =0.7.10`. There is no `dioxus 0.7.12` crate
+  to pin.
+- The ffmpeg 9.1 LGPL asset comes from the rolling `latest` release
+  of FFmpeg-Builds; CI verifies the asset digest from the GitHub API
+  at download time and asserts the 9.1 version string, so the pin is
+  the 9.1 branch asset rather than a frozen hash. The encoder probe
+  result is recorded in the `ffmpeg-probe.txt` artifact; if the LGPL
+  build ever drops `libopenh264`, transcoding falls back to `mpeg4`
+  (MPEG-4 Part 2), which phones may not decode — the probe warning
+  in CI is the signal to revisit the bundle.
+- Real-device behavior remains unproven until the device gate:
+  tray and lid behavior on the real laptop, WebView2 rendering,
+  Android foreground-service survival under Doze, SAF move semantics
+  per file provider, and cloudflared execution from the native
+  library directory on the spare Android device.

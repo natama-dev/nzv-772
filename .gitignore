@@ -9,3 +9,5 @@
 fcm-service-account.json
 *.age
 /dist
+
+apps/nana-host-app/android/jniLibs/

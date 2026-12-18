@@ -26,7 +26,7 @@
         </activity>
 
         <service
-            android:name="com.nanaimut.host.HostForegroundService"
+            android:name="dev.dioxus.main.HostForegroundService"
             android:foregroundServiceType="dataSync"
             android:exported="false" />
     </application>

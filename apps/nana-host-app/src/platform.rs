@@ -155,7 +155,7 @@ mod android_bridge {
 
     fn call_string_method(method: &str) -> Option<String> {
         with_env(|env| {
-            let class = env.find_class("com/nanaimut/host/HostBridge").ok()?;
+            let class = env.find_class("dev/dioxus/main/HostBridge").ok()?;
             let value = env
                 .call_static_method(class, method, "()Ljava/lang/String;", &[])
                 .ok()?;
@@ -170,7 +170,7 @@ mod android_bridge {
 
     fn call_bool_method(method: &str) -> Option<bool> {
         with_env(|env| {
-            let class = env.find_class("com/nanaimut/host/HostBridge").ok()?;
+            let class = env.find_class("dev/dioxus/main/HostBridge").ok()?;
             let value = env
                 .call_static_method(class, method, "()Z", &[])
                 .ok()?;
@@ -180,7 +180,7 @@ mod android_bridge {
 
     fn call_void_method(method: &str) {
         let _ = with_env(|env| {
-            let class = env.find_class("com/nanaimut/host/HostBridge").ok()?;
+            let class = env.find_class("dev/dioxus/main/HostBridge").ok()?;
             env.call_static_method(class, method, "()V", &[]).ok()?;
             Some(())
         });
@@ -217,7 +217,7 @@ mod android_bridge {
     pub fn pick_document(mime: &str) {
         let mime = mime.to_string();
         let _ = with_env(|env| {
-            let class = env.find_class("com/nanaimut/host/HostBridge").ok()?;
+            let class = env.find_class("dev/dioxus/main/HostBridge").ok()?;
             let text = env.new_string(&mime).ok()?;
             let object = JObject::from(text);
             let value = JValue::Object(&object);
@@ -243,7 +243,7 @@ mod android_bridge {
     pub fn thumbnail_bytes(path: &str) -> Option<Vec<u8>> {
         let path = path.to_string();
         with_env(|env| {
-            let class = env.find_class("com/nanaimut/host/HostBridge").ok()?;
+            let class = env.find_class("dev/dioxus/main/HostBridge").ok()?;
             let text = env.new_string(&path).ok()?;
             let object = JObject::from(text);
             let value = JValue::Object(&object);

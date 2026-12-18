@@ -197,18 +197,24 @@ jobs:
         shell: bash
         run: |
           export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
-          mkdir -p apps/nana-host-app/android/jniLibs/arm64-v8a
-          cp cloudflared-artifact/libcloudflared.so apps/nana-host-app/android/jniLibs/arm64-v8a/libcloudflared.so
-          (cd apps/nana-host-app && dx bundle --platform android --release --verbose)
-          apk_path="$(find target/dx -name '*.apk' -type f | head -1)"
+          (cd apps/nana-host-app && dx build --platform android --release --verbose)
+          gradle_root="$(dirname "$(find target/dx -name gradlew -type f | head -1)")"
+          if [ -z "$gradle_root" ] || [ ! -f "$gradle_root/gradlew" ]; then
+            echo "dx build produced no gradle project" >&2
+            exit 1
+          fi
+          mkdir -p "$gradle_root/app/src/main/jniLibs/arm64-v8a"
+          cp cloudflared-artifact/libcloudflared.so "$gradle_root/app/src/main/jniLibs/arm64-v8a/libcloudflared.so"
+          (cd "$gradle_root" && ./gradlew assembleRelease --console=plain)
+          apk_path="$(find "$gradle_root/app/build/outputs/apk/release" -name '*.apk' -type f | head -1)"
           if [ -z "$apk_path" ]; then
-            echo "dx bundle produced no apk" >&2
+            echo "gradle produced no apk" >&2
             exit 1
           fi
           mkdir -p dist
           cp "$apk_path" dist/nana-host-unsigned.apk
-          NANA_REQUIRED_PERMISSIONS="INTERNET POST_NOTIFICATIONS WAKE_LOCK FOREGROUND_SERVICE" scripts/android-static-check.sh dist/nana-host-unsigned.apk com.nanaimut.host
           unzip -l dist/nana-host-unsigned.apk | grep -q "lib/arm64-v8a/libcloudflared.so" || { echo "libcloudflared.so missing from host apk" >&2; exit 1; }
+          NANA_REQUIRED_PERMISSIONS="INTERNET POST_NOTIFICATIONS WAKE_LOCK FOREGROUND_SERVICE FOREGROUND_SERVICE_DATA_SYNC REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" scripts/android-static-check.sh dist/nana-host-unsigned.apk com.nanaimut.host
       - uses: actions/upload-artifact@v4
         if: steps.hostapp.outputs.present == 'true'
         with:
@@ -272,7 +278,7 @@ jobs:
           $actual = (Get-FileHash dist/bundle/cloudflared.exe -Algorithm SHA256).Hash.ToLower()
           if ($actual -ne $env:CLOUDFLARED_WINDOWS_SHA256) { throw "cloudflared sha256 mismatch: $actual" }
           $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" }
-          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest" -Headers $headers
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/tags/latest" -Headers $headers
           $asset = $release.assets | Where-Object { $_.name -like "*win64-lgpl*9.1*.zip" -and $_.name -notlike "*shared*" } | Select-Object -First 1
           if (-not $asset) { throw "ffmpeg 9.1 win64 lgpl asset not found" }
           Invoke-WebRequest -Uri $asset.browser_download_url -OutFile ffmpeg.zip
@@ -355,6 +361,7 @@ jobs:
           export CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
           GOOS=android GOARCH=arm64 CGO_ENABLED=1 go build -trimpath -ldflags "-s -w" -o ../dist/libcloudflared.so ./cmd/cloudflared
           file ../dist/libcloudflared.so
+          file ../dist/libcloudflared.so | grep -q "ARM aarch64" || { echo "libcloudflared.so is not an ARM aarch64 binary" >&2; exit 1; }
           sha256sum ../dist/libcloudflared.so
       - uses: actions/upload-artifact@v4
         with:
