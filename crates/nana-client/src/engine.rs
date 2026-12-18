@@ -1,3 +1,4 @@
+use crate::media::{MediaEngine, DEFAULT_CACHE_CAP_BYTES, PREFETCH_CHUNKS};
 use crate::mls::{MlsParty, MlsReceived};
 use crate::sync::{
     correction as compute_correction, decrypt_blob, encrypt_blob, ClockSync, Correction,
@@ -6,12 +7,13 @@ use crate::sync::{
 use crate::{AccountSession, ClientError, NanaClient};
 use nana_core::{
     from_hex,
+    media::{LIBRARY_EXPORTER_CONTEXT, LIBRARY_EXPORTER_LABEL, MEDIA_CHUNK_SIZE},
     sync::{
         decode_envelope, encode_envelope, valid_sync_body, AvatarRef, ItemKind, QueueItem,
         SyncBody, SyncEnvelope, BLOB_EXPORTER_LABEL, SESSION_EXPORTER_LABEL, SKIP_REQUEST_TTL_MS,
         SYNC_PAYLOAD_VERSION,
     },
-    to_hex, MAX_AVATAR_BYTES,
+    to_hex, MAX_AVATAR_BYTES, MEDIA_EXPORTER_LABEL,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -161,6 +163,10 @@ pub struct SyncEngine {
     clock: ClockSync,
     state: EnginePersist,
     session_key: Option<Vec<u8>>,
+    media: Option<MediaEngine>,
+    media_cache_dir: std::path::PathBuf,
+    media_cache_cap: u64,
+    media_keys_uploaded: bool,
 }
 
 impl SyncEngine {
@@ -168,6 +174,17 @@ impl SyncEngine {
         client: NanaClient,
         session: AccountSession,
         db_path: &str,
+    ) -> Result<Self, ClientError> {
+        let cache_dir = std::path::PathBuf::from(format!("{}.media-cache", db_path));
+        Self::open_with_media(client, session, db_path, &cache_dir, DEFAULT_CACHE_CAP_BYTES)
+    }
+
+    pub fn open_with_media(
+        client: NanaClient,
+        session: AccountSession,
+        db_path: &str,
+        media_cache_dir: &std::path::Path,
+        media_cache_cap: u64,
     ) -> Result<Self, ClientError> {
         let account_id = session.account_id;
         let identity = format!("nana-imut-account-{}", account_id);
@@ -185,6 +202,10 @@ impl SyncEngine {
             clock: ClockSync::new(),
             state,
             session_key: None,
+            media: None,
+            media_cache_dir: media_cache_dir.to_path_buf(),
+            media_cache_cap,
+            media_keys_uploaded: false,
         };
         engine.derive_session_key();
         let journal = engine.state.journal.clone();
@@ -244,7 +265,15 @@ impl SyncEngine {
         self.mls.create_group().map_err(ClientError::Protocol)?;
         let (welcome, _commit) = self.mls.add_partner(&package).map_err(ClientError::Protocol)?;
         self.ensure_blob_root();
-        self.client.mls_send(&self.session, "welcome", &welcome).await
+        self.client.mls_send(&self.session, "welcome", &welcome).await?;
+        self.upload_library_key_now().await;
+        Ok(())
+    }
+
+    pub async fn upload_library_key_now(&mut self) {
+        if let Some(key) = self.library_key() {
+            let _ = self.client.upload_library_key(&self.session, &key).await;
+        }
     }
 
     fn ensure_blob_root(&mut self) {
@@ -286,6 +315,96 @@ impl SyncEngine {
 
     pub fn session_key(&self) -> Option<&[u8]> {
         self.session_key.as_deref()
+    }
+
+    pub fn media_key(&self) -> Option<Vec<u8>> {
+        let session_id = self.active_session_id()?;
+        self.mls
+            .exporter_secret_label(MEDIA_EXPORTER_LABEL, session_id.as_bytes())
+            .ok()
+    }
+
+    pub fn library_key(&self) -> Option<Vec<u8>> {
+        if !self.mls.has_group() {
+            return None;
+        }
+        self.mls
+            .exporter_secret_label(LIBRARY_EXPORTER_LABEL, LIBRARY_EXPORTER_CONTEXT)
+            .ok()
+    }
+
+    pub fn media_engine(&self) -> Option<MediaEngine> {
+        self.media.clone()
+    }
+
+    pub fn current_local_file(&self) -> Option<String> {
+        let item_id = self.state.shared.as_ref()?.item_id.as_ref()?;
+        match &self.state.queue.get(item_id)?.kind {
+            ItemKind::Local { file_id } => Some(file_id.clone()),
+            ItemKind::Youtube { .. } => None,
+        }
+    }
+
+    fn build_media_engine(&mut self) -> Option<MediaEngine> {
+        if let Some(media) = &self.media {
+            if Some(media.session_id()) == self.active_session_id().as_deref() {
+                return Some(media.clone());
+            }
+        }
+        let session_id = self.active_session_id()?;
+        let media_key = self.media_key()?;
+        let library_key = self.library_key()?;
+        let media = MediaEngine::new(
+            self.client.clone(),
+            self.session.clone(),
+            session_id,
+            media_key,
+            library_key,
+            &self.media_cache_dir,
+            self.media_cache_cap,
+        )
+        .ok()?;
+        self.media = Some(media.clone());
+        self.media_keys_uploaded = false;
+        Some(media)
+    }
+
+    async fn ensure_media_for_current(&mut self) {
+        if !self.in_session() {
+            if let Some(media) = self.media.take() {
+                media.end().await;
+            }
+            self.media_keys_uploaded = false;
+            return;
+        }
+        let media = match self.build_media_engine() {
+            Some(media) => media,
+            None => return,
+        };
+        if !self.media_keys_uploaded {
+            if media.upload_keys().await.is_ok() {
+                self.media_keys_uploaded = true;
+            }
+        }
+        if let Some(file_id) = self.current_local_file() {
+            if let Ok(manifest) = media.manifest(&file_id).await {
+                if manifest.transcode_state == "ready" {
+                    if let Some(shared) = &self.state.shared {
+                        let position_ms = shared.shared_position(self.host_now(now_ms()));
+                        let duration_ms = manifest.duration_ms.unwrap_or(0);
+                        if duration_ms > 0 && manifest.total_size > 0 {
+                            let offset = manifest.total_size
+                                * position_ms.max(0) as u64
+                                / duration_ms as u64;
+                            let chunk = offset / MEDIA_CHUNK_SIZE;
+                            media.prefetch(&file_id, chunk, PREFETCH_CHUNKS).await;
+                        } else {
+                            media.prefetch(&file_id, 0, PREFETCH_CHUNKS).await;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn in_session(&self) -> bool {
@@ -398,6 +517,7 @@ impl SyncEngine {
                     } else if self.mls.join_group(&payload).is_ok() {
                         self.derive_session_key();
                         self.ensure_blob_root();
+                        self.upload_library_key_now().await;
                         ack_ids.push(entry.id);
                     }
                 }
@@ -445,6 +565,7 @@ impl SyncEngine {
         }
         events.extend(self.process_downloads().await);
         self.flush_outbox().await;
+        self.ensure_media_for_current().await;
         Ok(events)
     }
 
@@ -881,6 +1002,7 @@ impl SyncEngine {
         self.enqueue_and_flush(OutboxEntry::Envelope(invite)).await;
         self.send_resume_for_current().await;
         self.broadcast_playback().await;
+        self.ensure_media_for_current().await;
         Ok(session_id)
     }
 
@@ -897,6 +1019,7 @@ impl SyncEngine {
         let join = self.compose(SyncBody::SessionJoin { session_id });
         self.enqueue_and_flush(OutboxEntry::Envelope(join)).await;
         self.send_resume_for_current().await;
+        self.build_media_engine();
         Ok(())
     }
 
@@ -929,6 +1052,10 @@ impl SyncEngine {
         self.state.session = PersistSession::Idle;
         self.session_key = None;
         self.state.skip.clear();
+        if let Some(media) = self.media.take() {
+            media.end().await;
+        }
+        self.media_keys_uploaded = false;
         self.enqueue_and_flush(OutboxEntry::Envelope(envelope)).await;
     }
 
@@ -971,6 +1098,7 @@ impl SyncEngine {
             host_ts_ms: host_now,
         });
         self.broadcast_playback().await;
+        self.ensure_media_for_current().await;
     }
 
     async fn set_playback(

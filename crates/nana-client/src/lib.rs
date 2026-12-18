@@ -1,4 +1,5 @@
 pub mod engine;
+pub mod media;
 pub mod mls;
 pub mod pin;
 pub mod storage;
@@ -6,9 +7,15 @@ pub mod sync;
 
 use ed25519_dalek::{Signer, SigningKey};
 use nana_core::{
-    challenge_message, from_hex, to_hex, verification_words, HandshakeRequest, HandshakeResponse,
-    KeyPackageResponse, KeyPackageUploadRequest, LoginRequest, LoginResponse, MlsAckRequest,
-    MlsInboxResponse, MlsSendRequest, PairRequest, PairResponse, PartnerInfoResponse,
+    challenge_message, from_hex,
+    media::{
+        LibraryAddRequest, LibraryAddResponse, LibraryKeyRequest, LibraryResponse,
+        LibraryStatusResponse, MediaManifest, MediaSessionEndRequest, MediaSessionKeyRequest,
+        RescanResponse,
+    },
+    to_hex, verification_words, HandshakeRequest, HandshakeResponse, KeyPackageResponse,
+    KeyPackageUploadRequest, LoginRequest, LoginResponse, MlsAckRequest, MlsInboxResponse,
+    MlsSendRequest, PairRequest, PairResponse, PartnerInfoResponse,
     PasswordResetCompleteRequest, PinResetCompleteRequest, PresenceResponse, ProfileResponse,
     ProfileUpdateRequest, ResetCodeResponse, TimeResponse, VerifyRequest, VerifyResponse,
     PROTOCOL_VERSION, PUBLIC_KEY_LEN,
@@ -96,6 +103,7 @@ pub fn words_for_pair(
     Some(verification_words(&host_key, own_public_key, &partner_key))
 }
 
+#[derive(Clone)]
 pub struct NanaClient {
     base_url: String,
     http: reqwest::Client,
@@ -490,6 +498,187 @@ impl NanaClient {
             return Err(ClientError::Rejected);
         }
         Ok(())
+    }
+
+    pub async fn library_list(
+        &self,
+        session: &AccountSession,
+    ) -> Result<LibraryResponse, ClientError> {
+        let (status, text) = self.get_authed_raw("/library", &session.token).await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        serde_json::from_str(&text).map_err(|error| ClientError::Protocol(error.to_string()))
+    }
+
+    pub async fn library_status(
+        &self,
+        session: &AccountSession,
+    ) -> Result<LibraryStatusResponse, ClientError> {
+        let (status, text) = self.get_authed_raw("/library/status", &session.token).await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        serde_json::from_str(&text).map_err(|error| ClientError::Protocol(error.to_string()))
+    }
+
+    pub async fn library_rescan(
+        &self,
+        session: &AccountSession,
+    ) -> Result<RescanResponse, ClientError> {
+        let (status, text) = self
+            .post_authed_raw("/library/rescan", Some(&session.token), "{}")
+            .await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        serde_json::from_str(&text).map_err(|error| ClientError::Protocol(error.to_string()))
+    }
+
+    pub async fn library_add(
+        &self,
+        session: &AccountSession,
+        source_path: &str,
+        move_file: bool,
+    ) -> Result<LibraryAddResponse, ClientError> {
+        let request = LibraryAddRequest {
+            source_path: source_path.to_string(),
+            move_file,
+        };
+        let body = serde_json::to_string(&request)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        let (status, text) = self
+            .post_authed_raw("/library/add", Some(&session.token), &body)
+            .await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        serde_json::from_str(&text).map_err(|error| ClientError::Protocol(error.to_string()))
+    }
+
+    pub async fn upload_library_key(
+        &self,
+        session: &AccountSession,
+        key: &[u8],
+    ) -> Result<(), ClientError> {
+        let request = LibraryKeyRequest {
+            key_hex: to_hex(key),
+        };
+        let body = serde_json::to_string(&request)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        let (status, _) = self
+            .post_authed_raw("/library/key", Some(&session.token), &body)
+            .await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        Ok(())
+    }
+
+    pub async fn fetch_thumbnail_ciphertext(
+        &self,
+        session: &AccountSession,
+        file_id: &str,
+    ) -> Result<Vec<u8>, ClientError> {
+        self.get_bytes_authed(&format!("/library/{}/thumbnail", file_id), &session.token)
+            .await
+    }
+
+    pub async fn upload_media_key(
+        &self,
+        session: &AccountSession,
+        session_id: &str,
+        key: &[u8],
+    ) -> Result<(), ClientError> {
+        let request = MediaSessionKeyRequest {
+            session_id: session_id.to_string(),
+            key_hex: to_hex(key),
+        };
+        let body = serde_json::to_string(&request)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        let (status, _) = self
+            .post_authed_raw("/media/session-key", Some(&session.token), &body)
+            .await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        Ok(())
+    }
+
+    pub async fn end_media_session(
+        &self,
+        session: &AccountSession,
+        session_id: &str,
+    ) -> Result<(), ClientError> {
+        let request = MediaSessionEndRequest {
+            session_id: session_id.to_string(),
+        };
+        let body = serde_json::to_string(&request)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        let url = format!("{}/media/session-key", self.base_url);
+        let response = self
+            .http
+            .delete(&url)
+            .header("Authorization", format!("Bearer {}", session.token))
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| ClientError::Transport(error.to_string()))?;
+        if response.status().as_u16() != 200 {
+            return Err(ClientError::Rejected);
+        }
+        Ok(())
+    }
+
+    pub async fn media_manifest(
+        &self,
+        session: &AccountSession,
+        file_id: &str,
+    ) -> Result<MediaManifest, ClientError> {
+        let (status, text) = self
+            .get_authed_raw(&format!("/media/{}/manifest", file_id), &session.token)
+            .await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        serde_json::from_str(&text).map_err(|error| ClientError::Protocol(error.to_string()))
+    }
+
+    pub async fn media_chunk(
+        &self,
+        session: &AccountSession,
+        file_id: &str,
+        chunk_index: u64,
+    ) -> Result<Vec<u8>, ClientError> {
+        self.get_bytes_authed(
+            &format!("/media/{}/chunk/{}", file_id, chunk_index),
+            &session.token,
+        )
+        .await
+    }
+
+    pub async fn get_bytes_authed(
+        &self,
+        path: &str,
+        token: &str,
+    ) -> Result<Vec<u8>, ClientError> {
+        let url = format!("{}{}", self.base_url, path);
+        let response = self
+            .http
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", token))
+            .send()
+            .await
+            .map_err(|error| ClientError::Transport(error.to_string()))?;
+        if response.status().as_u16() != 200 {
+            return Err(ClientError::Rejected);
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| ClientError::Transport(error.to_string()))?;
+        Ok(bytes.to_vec())
     }
 
     pub fn set_base_url(&mut self, base_url: &str) {
