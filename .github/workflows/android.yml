@@ -60,7 +60,14 @@ jobs:
           export CXX_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
           export AR_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
-          dx bundle --platform android --release --verbose
+          set +e
+          dx bundle --platform android --release --verbose > "$GITHUB_WORKSPACE/dx-bundle.log" 2>&1
+          code=$?
+          tail -80 "$GITHUB_WORKSPACE/dx-bundle.log"
+          if [ "$code" -ne 0 ]; then
+            python3 -c "import sys; data=open(sys.argv[1]).read()[-6000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=dx bundle app failed::' + data)" "$GITHUB_WORKSPACE/dx-bundle.log"
+            exit "$code"
+          fi
       - name: Locate APK
         id: apk
         shell: bash

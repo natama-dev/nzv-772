@@ -114,10 +114,17 @@ jobs:
           export CXX_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
           export AR_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
-          (cd apps/nana-app && dx bundle --platform android --release --verbose)
+          set +e
+          (cd apps/nana-app && dx bundle --platform android --release --verbose) > dx-bundle.log 2>&1
+          code=$?
+          tail -80 dx-bundle.log
+          if [ "$code" -ne 0 ]; then
+            python3 -c "import sys; data=open('dx-bundle.log').read()[-6000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=dx bundle app failed::' + data)"
+            exit "$code"
+          fi
           apk_path="$(find target/dx -name '*.apk' -type f | head -1)"
           if [ -z "$apk_path" ]; then
-            echo "dx bundle produced no apk" >&2
+            echo "::error title=app apk missing::dx bundle produced no apk"
             exit 1
           fi
           mkdir -p dist
@@ -200,6 +207,10 @@ jobs:
         if: steps.hostapp.outputs.present == 'true'
         shell: bash
         run: |
+          export CC_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          export CXX_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
+          export AR_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
           set +e
           (cd apps/nana-host-app && dx build --platform android --release --verbose) > dx-build.log 2>&1
           code=$?
