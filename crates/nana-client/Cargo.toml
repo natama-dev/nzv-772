@@ -11,3 +11,7 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 nana-core.workspace = true
+argon2.workspace = true
+openmls.workspace = true
+openmls_rust_crypto.workspace = true
+openmls_basic_credential.workspace = true

@@ -1,7 +1,13 @@
+pub mod mls;
+pub mod pin;
+
 use ed25519_dalek::{Signer, SigningKey};
 use nana_core::{
-    challenge_message, from_hex, to_hex, HandshakeRequest, HandshakeResponse, VerifyRequest,
-    VerifyResponse, PROTOCOL_VERSION, PUBLIC_KEY_LEN,
+    challenge_message, from_hex, to_hex, verification_words, HandshakeRequest, HandshakeResponse,
+    KeyPackageResponse, KeyPackageUploadRequest, LoginRequest, LoginResponse, MlsInboxResponse,
+    MlsSendRequest, PairRequest, PairResponse, PartnerInfoResponse, PasswordResetCompleteRequest,
+    PinResetCompleteRequest, ProfileResponse, ProfileUpdateRequest, ResetCodeResponse,
+    VerifyRequest, VerifyResponse, PROTOCOL_VERSION, PUBLIC_KEY_LEN,
 };
 use std::fmt;
 
@@ -61,6 +67,31 @@ pub struct Session {
     pub expires_in_seconds: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct AccountSession {
+    pub token: String,
+    pub expires_in_seconds: u64,
+    pub account_id: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PairOutcome {
+    pub account_id: i64,
+    pub host_public_key: String,
+    pub partner_public_key: Option<String>,
+    pub words: Option<[String; 4]>,
+}
+
+pub fn words_for_pair(
+    host_public_key_hex: &str,
+    own_public_key: &[u8],
+    partner_public_key_hex: &str,
+) -> Option<[String; 4]> {
+    let host_key = from_hex(host_public_key_hex)?;
+    let partner_key = from_hex(partner_public_key_hex)?;
+    Some(verification_words(&host_key, own_public_key, &partner_key))
+}
+
 pub struct NanaClient {
     base_url: String,
     http: reqwest::Client,
@@ -108,6 +139,255 @@ impl NanaClient {
         Ok(())
     }
 
+    pub async fn pair(
+        &self,
+        keypair: &DeviceKeypair,
+        code: &str,
+        username: &str,
+        password: &str,
+        display_name: &str,
+    ) -> Result<PairOutcome, ClientError> {
+        let request = PairRequest {
+            protocol_version: PROTOCOL_VERSION,
+            code: code.to_string(),
+            device_public_key: keypair.public_key_hex(),
+            username: username.to_string(),
+            password: password.to_string(),
+            display_name: display_name.to_string(),
+        };
+        let body = serde_json::to_string(&request)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        let (status, text) = self.post_raw("/pair", &body).await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        let response: PairResponse = serde_json::from_str(&text)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        let words = response.partner_public_key.as_deref().and_then(|partner| {
+            words_for_pair(
+                &response.host_public_key,
+                &keypair.public_key_bytes(),
+                partner,
+            )
+        });
+        Ok(PairOutcome {
+            account_id: response.account_id,
+            host_public_key: response.host_public_key,
+            partner_public_key: response.partner_public_key,
+            words,
+        })
+    }
+
+    pub async fn login(
+        &self,
+        device_session: &Session,
+        username: &str,
+        password: &str,
+    ) -> Result<AccountSession, ClientError> {
+        let request = LoginRequest {
+            username: username.to_string(),
+            password: password.to_string(),
+        };
+        let body = serde_json::to_string(&request)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        let (status, text) = self
+            .post_authed_raw("/login", Some(&device_session.token), &body)
+            .await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        let response: LoginResponse = serde_json::from_str(&text)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        Ok(AccountSession {
+            token: response.session_token,
+            expires_in_seconds: response.expires_in_seconds,
+            account_id: response.account_id,
+        })
+    }
+
+    pub async fn partner_info(
+        &self,
+        session: &AccountSession,
+    ) -> Result<PartnerInfoResponse, ClientError> {
+        let (status, text) = self.get_authed_raw("/account/partner", &session.token).await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        serde_json::from_str(&text).map_err(|error| ClientError::Protocol(error.to_string()))
+    }
+
+    pub async fn profile(
+        &self,
+        session: &AccountSession,
+    ) -> Result<ProfileResponse, ClientError> {
+        let (status, text) = self.get_authed_raw("/account/profile", &session.token).await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        serde_json::from_str(&text).map_err(|error| ClientError::Protocol(error.to_string()))
+    }
+
+    pub async fn update_profile(
+        &self,
+        session: &AccountSession,
+        display_name: &str,
+        avatar: &[u8],
+    ) -> Result<(), ClientError> {
+        let request = ProfileUpdateRequest {
+            display_name: display_name.to_string(),
+            avatar_hex: to_hex(avatar),
+        };
+        let body = serde_json::to_string(&request)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        let (status, _) = self
+            .post_authed_raw("/account/profile", Some(&session.token), &body)
+            .await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        Ok(())
+    }
+
+    pub async fn request_password_reset(
+        &self,
+        session: &AccountSession,
+    ) -> Result<ResetCodeResponse, ClientError> {
+        let (status, text) = self
+            .post_authed_raw("/account/reset/request", Some(&session.token), "{}")
+            .await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        serde_json::from_str(&text).map_err(|error| ClientError::Protocol(error.to_string()))
+    }
+
+    pub async fn complete_password_reset(
+        &self,
+        device_session: &Session,
+        username: &str,
+        code: &str,
+        new_password: &str,
+    ) -> Result<(), ClientError> {
+        let request = PasswordResetCompleteRequest {
+            username: username.to_string(),
+            code: code.to_string(),
+            new_password: new_password.to_string(),
+        };
+        let body = serde_json::to_string(&request)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        let (status, _) = self
+            .post_authed_raw(
+                "/account/reset/complete",
+                Some(&device_session.token),
+                &body,
+            )
+            .await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        Ok(())
+    }
+
+    pub async fn request_pin_reset(
+        &self,
+        session: &AccountSession,
+    ) -> Result<ResetCodeResponse, ClientError> {
+        let (status, text) = self
+            .post_authed_raw("/account/pin-reset/request", Some(&session.token), "{}")
+            .await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        serde_json::from_str(&text).map_err(|error| ClientError::Protocol(error.to_string()))
+    }
+
+    pub async fn complete_pin_reset(
+        &self,
+        device_session: &Session,
+        code: &str,
+    ) -> Result<(), ClientError> {
+        let request = PinResetCompleteRequest {
+            code: code.to_string(),
+        };
+        let body = serde_json::to_string(&request)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        let (status, _) = self
+            .post_authed_raw(
+                "/account/pin-reset/complete",
+                Some(&device_session.token),
+                &body,
+            )
+            .await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        Ok(())
+    }
+
+    pub async fn upload_key_package(
+        &self,
+        session: &AccountSession,
+        key_package: &[u8],
+    ) -> Result<(), ClientError> {
+        let request = KeyPackageUploadRequest {
+            key_package_hex: to_hex(key_package),
+        };
+        let body = serde_json::to_string(&request)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        let (status, _) = self
+            .post_authed_raw("/mls/key-package", Some(&session.token), &body)
+            .await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        Ok(())
+    }
+
+    pub async fn fetch_partner_key_package(
+        &self,
+        session: &AccountSession,
+    ) -> Result<KeyPackageResponse, ClientError> {
+        let (status, text) = self
+            .get_authed_raw("/mls/key-package/partner", &session.token)
+            .await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        serde_json::from_str(&text).map_err(|error| ClientError::Protocol(error.to_string()))
+    }
+
+    pub async fn mls_send(
+        &self,
+        session: &AccountSession,
+        kind: &str,
+        payload: &[u8],
+    ) -> Result<(), ClientError> {
+        let request = MlsSendRequest {
+            kind: kind.to_string(),
+            payload_hex: to_hex(payload),
+        };
+        let body = serde_json::to_string(&request)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        let (status, _) = self
+            .post_authed_raw("/mls/send", Some(&session.token), &body)
+            .await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        Ok(())
+    }
+
+    pub async fn mls_inbox(
+        &self,
+        session: &AccountSession,
+    ) -> Result<MlsInboxResponse, ClientError> {
+        let (status, text) = self.get_authed_raw("/mls/inbox", &session.token).await?;
+        if status != 200 {
+            return Err(ClientError::Rejected);
+        }
+        serde_json::from_str(&text).map_err(|error| ClientError::Protocol(error.to_string()))
+    }
+
     pub async fn handshake_raw(
         &self,
         protocol_version: u16,
@@ -139,29 +419,50 @@ impl NanaClient {
     }
 
     pub async fn ping_raw(&self, token_hex: &str) -> Result<(u16, String), ClientError> {
-        let url = format!("{}/session/ping", self.base_url);
-        let response = self
+        self.get_authed_raw("/session/ping", token_hex).await
+    }
+
+    pub async fn post_raw(&self, path: &str, body: &str) -> Result<(u16, String), ClientError> {
+        self.post_authed_raw(path, None, body).await
+    }
+
+    pub async fn post_authed_raw(
+        &self,
+        path: &str,
+        token: Option<&str>,
+        body: &str,
+    ) -> Result<(u16, String), ClientError> {
+        let url = format!("{}{}", self.base_url, path);
+        let mut request = self
             .http
-            .get(&url)
-            .header("Authorization", format!("Bearer {}", token_hex))
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .body(body.to_string());
+        if let Some(token) = token {
+            request = request.header("Authorization", format!("Bearer {}", token));
+        }
+        let response = request
             .send()
             .await
             .map_err(|error| ClientError::Transport(error.to_string()))?;
         let status = response.status().as_u16();
-        let body = response
+        let text = response
             .text()
             .await
             .map_err(|error| ClientError::Transport(error.to_string()))?;
-        Ok((status, body))
+        Ok((status, text))
     }
 
-    pub async fn post_raw(&self, path: &str, body: &str) -> Result<(u16, String), ClientError> {
+    pub async fn get_authed_raw(
+        &self,
+        path: &str,
+        token: &str,
+    ) -> Result<(u16, String), ClientError> {
         let url = format!("{}{}", self.base_url, path);
         let response = self
             .http
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .body(body.to_string())
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", token))
             .send()
             .await
             .map_err(|error| ClientError::Transport(error.to_string()))?;
