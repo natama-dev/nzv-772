@@ -473,6 +473,25 @@ impl NanaClient {
         Ok(bytes.to_vec())
     }
 
+    pub async fn delete_blob(
+        &self,
+        session: &AccountSession,
+        blob_id: &str,
+    ) -> Result<(), ClientError> {
+        let url = format!("{}/blob/{}", self.base_url, blob_id);
+        let response = self
+            .http
+            .delete(&url)
+            .header("Authorization", format!("Bearer {}", session.token))
+            .send()
+            .await
+            .map_err(|error| ClientError::Transport(error.to_string()))?;
+        if response.status().as_u16() != 200 {
+            return Err(ClientError::Rejected);
+        }
+        Ok(())
+    }
+
     pub fn set_base_url(&mut self, base_url: &str) {
         self.base_url = base_url.trim_end_matches('/').to_string();
     }

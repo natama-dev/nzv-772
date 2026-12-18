@@ -31,6 +31,7 @@ pub struct ChatMessage {
     pub sender: i64,
     pub kind: ChatKind,
     pub host_ts_ms: i64,
+    pub lamport: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +88,7 @@ enum PendingDownloadKind {
         sender: i64,
         duration_ms: u32,
         host_ts_ms: i64,
+        lamport: u64,
     },
     Avatar {
         sender: i64,
@@ -120,6 +122,7 @@ struct EnginePersist {
     watermark: i64,
     pending_downloads: Vec<PendingDownload>,
     partner_last_heartbeat_ms: Option<i64>,
+    blob_root: Option<Vec<u8>>,
 }
 
 impl Default for EnginePersist {
@@ -145,6 +148,7 @@ impl Default for EnginePersist {
             watermark: 0,
             pending_downloads: Vec::new(),
             partner_last_heartbeat_ms: None,
+            blob_root: None,
         }
     }
 }
@@ -239,7 +243,35 @@ impl SyncEngine {
             .ok_or_else(|| ClientError::Protocol("invalid key package".to_string()))?;
         self.mls.create_group().map_err(ClientError::Protocol)?;
         let (welcome, _commit) = self.mls.add_partner(&package).map_err(ClientError::Protocol)?;
+        self.ensure_blob_root();
         self.client.mls_send(&self.session, "welcome", &welcome).await
+    }
+
+    fn ensure_blob_root(&mut self) {
+        if self.state.blob_root.is_none() && self.mls.has_group() {
+            if let Ok(root) = self
+                .mls
+                .exporter_secret_label(BLOB_EXPORTER_LABEL, b"blob-root-v1")
+            {
+                self.state.blob_root = Some(root);
+                self.persist();
+            }
+        }
+    }
+
+    fn blob_key(&mut self, blob_id: &str) -> Result<Vec<u8>, ClientError> {
+        self.ensure_blob_root();
+        let root = self
+            .state
+            .blob_root
+            .clone()
+            .ok_or_else(|| ClientError::Protocol("blob root unavailable".to_string()))?;
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"nana-imut blob key v1");
+        hasher.update(&root);
+        hasher.update(blob_id.as_bytes());
+        Ok(hasher.finalize().to_vec())
     }
 
     fn derive_session_key(&mut self) {
@@ -352,32 +384,43 @@ impl SyncEngine {
         let inbox = self.client.mls_inbox(&self.session).await?;
         let mut ack_ids: Vec<i64> = Vec::new();
         for entry in &inbox.messages {
-            ack_ids.push(entry.id);
             let payload = match from_hex(&entry.payload_hex) {
                 Some(payload) => payload,
-                None => continue,
+                None => {
+                    ack_ids.push(entry.id);
+                    continue;
+                }
             };
             match entry.kind.as_str() {
                 "welcome" => {
-                    if !self.mls.has_group() {
-                        let _ = self.mls.join_group(&payload);
+                    if self.mls.has_group() {
+                        ack_ids.push(entry.id);
+                    } else if self.mls.join_group(&payload).is_ok() {
                         self.derive_session_key();
+                        self.ensure_blob_root();
+                        ack_ids.push(entry.id);
                     }
                 }
-                "application" => match self.mls.decrypt(&payload) {
-                    Ok(MlsReceived::Application(plaintext)) => {
-                        self.state.journal.push((entry.id, plaintext));
+                "application" => {
+                    match self.mls.decrypt(&payload) {
+                        Ok(MlsReceived::Application(plaintext)) => {
+                            self.state.journal.push((entry.id, plaintext));
+                            self.persist();
+                        }
+                        Ok(_) => {}
+                        Err(_) => {}
                     }
-                    Ok(_) => {}
-                    Err(_) => {}
-                },
+                    ack_ids.push(entry.id);
+                }
                 "commit" | "proposal" => {
                     let _ = self.mls.decrypt(&payload);
+                    ack_ids.push(entry.id);
                 }
-                _ => {}
+                _ => {
+                    ack_ids.push(entry.id);
+                }
             }
         }
-        self.persist();
         let host_now = self.host_now(local_now_ms);
         let mut events = Vec::new();
         let journal = self.state.journal.clone();
@@ -394,6 +437,12 @@ impl SyncEngine {
         if !ack_ids.is_empty() {
             let _ = self.client.mls_ack(&self.session, &ack_ids).await;
         }
+        if events
+            .iter()
+            .any(|event| matches!(event, EngineEvent::Joined { .. }))
+        {
+            self.broadcast_playback().await;
+        }
         events.extend(self.process_downloads().await);
         self.flush_outbox().await;
         Ok(events)
@@ -406,7 +455,14 @@ impl SyncEngine {
         for download in pending {
             let applied = self.apply_download(&download).await;
             match applied {
-                Some(event) => events.push(event),
+                Some(event) => {
+                    events.push(event);
+                    self.persist();
+                    let _ = self
+                        .client
+                        .delete_blob(&self.session, &download.blob_id)
+                        .await;
+                }
                 None => remaining.push(download),
             }
         }
@@ -421,10 +477,7 @@ impl SyncEngine {
             .download_blob(&self.session, &download.blob_id)
             .await
             .ok()?;
-        let key = self
-            .mls
-            .exporter_secret_label(BLOB_EXPORTER_LABEL, download.blob_id.as_bytes())
-            .ok()?;
+        let key = self.blob_key(&download.blob_id).ok()?;
         let plaintext = decrypt_blob(&key, &download.nonce, &ciphertext).ok()?;
         match &download.kind {
             PendingDownloadKind::Voice {
@@ -432,6 +485,7 @@ impl SyncEngine {
                 sender,
                 duration_ms,
                 host_ts_ms,
+                lamport,
             } => {
                 if self.chat_contains(client_msg_id) {
                     return Some(EngineEvent::ChatVoice {
@@ -447,6 +501,7 @@ impl SyncEngine {
                         audio: plaintext,
                     },
                     host_ts_ms: *host_ts_ms,
+                    lamport: *lamport,
                 });
                 Some(EngineEvent::ChatVoice {
                     from: *sender,
@@ -497,11 +552,20 @@ impl SyncEngine {
         let mut events = Vec::new();
         match &envelope.body {
             SyncBody::SessionInvite { session_id } => {
-                if matches!(self.state.session, PersistSession::Idle) {
+                let accept = match &self.state.session {
+                    PersistSession::Idle => true,
+                    PersistSession::Active {
+                        session_id: mine,
+                    } => session_id.as_str() < mine.as_str(),
+                    PersistSession::Invited { .. } => false,
+                };
+                if accept {
                     self.state.session = PersistSession::Invited {
                         session_id: session_id.clone(),
                         inviter: sender,
                     };
+                    self.session_key = None;
+                    self.state.skip.clear();
                     events.push(EngineEvent::Invite {
                         session_id: session_id.clone(),
                         from: sender,
@@ -631,6 +695,7 @@ impl SyncEngine {
                         sender,
                         kind: ChatKind::Text(text.clone()),
                         host_ts_ms: host_now_ms,
+                        lamport: envelope.lamport,
                     });
                     events.push(EngineEvent::ChatText {
                         from: sender,
@@ -655,6 +720,7 @@ impl SyncEngine {
                             sender,
                             duration_ms: *duration_ms,
                             host_ts_ms: host_now_ms,
+                            lamport: envelope.lamport,
                         },
                         blob_id: blob_id.clone(),
                         nonce: nonce.clone(),
@@ -719,6 +785,7 @@ impl SyncEngine {
         if let Some(shared) = self.state.shared.clone() {
             if let Some(item_id) = &shared.item_id {
                 let position = shared.shared_position(host_now_ms);
+                self.state.lamport += 1;
                 let version = (self.state.lamport, self.account_id);
                 self.store_resume(item_id, position, version);
             }
@@ -776,6 +843,11 @@ impl SyncEngine {
     pub async fn start_session(&mut self, local_now_ms: i64) -> Result<String, ClientError> {
         if self.in_session() {
             return Err(ClientError::Protocol("session already active".to_string()));
+        }
+        if matches!(self.state.session, PersistSession::Invited { .. }) {
+            return Err(ClientError::Protocol(
+                "partner invite pending; join instead".to_string(),
+            ));
         }
         let session_id = random_hex(16)?;
         let host_now = self.host_now(local_now_ms);
@@ -1094,7 +1166,7 @@ impl SyncEngine {
     }
 
     pub async fn send_chat(&mut self, text: &str, local_now_ms: i64) {
-        let (seq, _lamport) = self.next_counters();
+        let (seq, lamport) = self.next_counters();
         let client_msg_id = format!("{}-{}", self.account_id, seq);
         let host_now = self.host_now(local_now_ms);
         self.state.chat.push(ChatMessage {
@@ -1102,6 +1174,7 @@ impl SyncEngine {
             sender: self.account_id,
             kind: ChatKind::Text(text.to_string()),
             host_ts_ms: host_now,
+            lamport,
         });
         let envelope = self.compose(SyncBody::ChatText {
             client_msg_id,
@@ -1117,12 +1190,9 @@ impl SyncEngine {
         local_now_ms: i64,
     ) -> Result<(), ClientError> {
         let blob_id = random_hex(16)?;
-        let key = self
-            .mls
-            .exporter_secret_label(BLOB_EXPORTER_LABEL, blob_id.as_bytes())
-            .map_err(ClientError::Protocol)?;
+        let key = self.blob_key(&blob_id)?;
         let (nonce, ciphertext) = encrypt_blob(&key, audio).map_err(ClientError::Protocol)?;
-        let (seq, _lamport) = self.next_counters();
+        let (seq, lamport) = self.next_counters();
         let client_msg_id = format!("{}-{}", self.account_id, seq);
         let host_now = self.host_now(local_now_ms);
         self.state.chat.push(ChatMessage {
@@ -1133,6 +1203,7 @@ impl SyncEngine {
                 audio: audio.to_vec(),
             },
             host_ts_ms: host_now,
+            lamport,
         });
         let envelope = self.compose(SyncBody::ChatVoiceNote {
             client_msg_id,
@@ -1149,8 +1220,15 @@ impl SyncEngine {
         Ok(())
     }
 
-    pub fn chat(&self) -> &[ChatMessage] {
-        &self.state.chat
+    pub fn chat(&self) -> Vec<ChatMessage> {
+        let mut chat = self.state.chat.clone();
+        chat.sort_by(|a, b| {
+            a.lamport
+                .cmp(&b.lamport)
+                .then_with(|| a.sender.cmp(&b.sender))
+                .then_with(|| a.client_msg_id.cmp(&b.client_msg_id))
+        });
+        chat
     }
 
     pub async fn update_profile(
@@ -1170,10 +1248,7 @@ impl SyncEngine {
             self.enqueue_and_flush(OutboxEntry::Envelope(envelope)).await;
         } else {
             let blob_id = random_hex(16)?;
-            let key = self
-                .mls
-                .exporter_secret_label(BLOB_EXPORTER_LABEL, blob_id.as_bytes())
-                .map_err(ClientError::Protocol)?;
+            let key = self.blob_key(&blob_id)?;
             let (nonce, ciphertext) =
                 encrypt_blob(&key, avatar).map_err(ClientError::Protocol)?;
             let envelope = self.compose(SyncBody::ProfileUpdate {
@@ -1236,4 +1311,92 @@ pub fn seen_chat_ids(chat: &[ChatMessage]) -> HashSet<String> {
     chat.iter()
         .map(|message| message.client_msg_id.clone())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offline_engine() -> (SyncEngine, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "nana-engine-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = AccountSession {
+            token: "00".repeat(32),
+            expires_in_seconds: 3600,
+            account_id: 1,
+        };
+        let engine = SyncEngine::open(
+            NanaClient::new("http://127.0.0.1:9"),
+            session,
+            &dir.join("engine.db").to_string_lossy(),
+        )
+        .unwrap();
+        (engine, dir)
+    }
+
+    fn playback_envelope(
+        seq: u64,
+        lamport: u64,
+        session_id: &str,
+        position_ms: i64,
+    ) -> SyncEnvelope {
+        SyncEnvelope {
+            version: SYNC_PAYLOAD_VERSION,
+            sender_account_id: 2,
+            seq,
+            lamport,
+            body: SyncBody::PlaybackState {
+                session_id: session_id.to_string(),
+                item_id: Some("item-1".to_string()),
+                position_ms,
+                playing: true,
+                rate_milli: 1000,
+                host_ts_ms: 100_000,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_playback_states_are_dropped() {
+        let (mut engine, dir) = offline_engine();
+        let session_id = engine.start_session(0).await.unwrap();
+        engine.apply_envelope(&playback_envelope(5, 5, &session_id, 10_000), 100_000);
+        assert_eq!(engine.shared().unwrap().position_ms, 10_000);
+        engine.apply_envelope(&playback_envelope(3, 3, &session_id, 99_999), 100_000);
+        assert_eq!(engine.shared().unwrap().position_ms, 10_000);
+        engine.apply_envelope(&playback_envelope(6, 4, &session_id, 88_888), 100_000);
+        assert_eq!(engine.shared().unwrap().position_ms, 10_000);
+        engine.apply_envelope(&playback_envelope(7, 7, &session_id, 20_000), 100_000);
+        assert_eq!(engine.shared().unwrap().position_ms, 20_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn outbox_persists_across_reopen() {
+        let (mut engine, dir) = offline_engine();
+        engine.send_chat("queued one", 0).await;
+        engine.send_chat("queued two", 0).await;
+        assert_eq!(engine.outbox_len(), 2);
+        let session = AccountSession {
+            token: "00".repeat(32),
+            expires_in_seconds: 3600,
+            account_id: 1,
+        };
+        let reopened = SyncEngine::open(
+            NanaClient::new("http://127.0.0.1:9"),
+            session,
+            &dir.join("engine.db").to_string_lossy(),
+        )
+        .unwrap();
+        assert_eq!(reopened.outbox_len(), 2);
+        assert_eq!(reopened.chat().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

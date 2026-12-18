@@ -788,6 +788,7 @@ pub fn build_router(state: Arc<HostState>) -> Router {
             "/blob/{id}",
             post(blob_upload)
                 .get(blob_download)
+                .delete(blob_delete)
                 .layer(DefaultBodyLimit::max(MAX_BLOB_BYTES + 65_536)),
         )
         .fallback(generic_fallback)
@@ -1413,6 +1414,34 @@ async fn blob_download(
             .into_response(),
         None => generic_error(),
     }
+}
+
+async fn blob_delete(
+    State(state): State<Arc<HostState>>,
+    headers: HeaderMap,
+    Path(blob_id): Path<String>,
+) -> Response {
+    let account_id = match account_session(&state, &headers) {
+        Some((account_id, _)) => account_id,
+        None => return generic_error(),
+    };
+    if !valid_blob_id(&blob_id) {
+        return generic_error();
+    }
+    let db = state.lock_db();
+    let deleted = db
+        .execute(
+            "DELETE FROM blobs WHERE id = ?1 AND recipient_account_id = ?2",
+            params![blob_id, account_id],
+        )
+        .unwrap_or(0);
+    if deleted == 0 {
+        return generic_error();
+    }
+    Json(StatusResponse {
+        status: "ok".to_string(),
+    })
+    .into_response()
 }
 
 async fn generic_fallback() -> Response {
