@@ -1,5 +1,5 @@
 [application]
-name = "nana-app"
+name = "Nana Imut"
 
 [bundle]
 identifier = "com.nanaimut.bgt"
@@ -10,3 +10,8 @@ icon = ["assets/icon.png"]
 min_sdk = 26
 target_sdk = 35
 compile_sdk = 36
+
+[android.raw]
+application = '''
+<activity xmlns:tools="http://schemas.android.com/tools" android:name="dev.dioxus.main.MainActivity" android:configChanges="orientation|screenLayout|screenSize|smallestScreenSize|keyboardHidden" tools:replace="android:configChanges" />
+'''
