@@ -180,7 +180,7 @@ pub struct HostState {
     media_session: Mutex<Option<MediaSessionState>>,
     library_key: Mutex<Option<[u8; MEDIA_KEY_LEN]>>,
     media_limiter: Mutex<RateLimiter>,
-    transcode_jobs: Mutex<HashMap<String, TranscodeJobState>>,
+    transcode_jobs: Mutex<HashMap<String, (TranscodeJobState, i64)>>,
 }
 
 impl HostState {
@@ -893,6 +893,19 @@ impl HostState {
                     removed += 1;
                 }
             }
+        }
+        {
+            let current_ids: std::collections::HashSet<&str> =
+                scanned.iter().map(|file| file.file_id.as_str()).collect();
+            for file_id in existing.values() {
+                if !current_ids.contains(file_id.as_str()) {
+                    let _ = fs::remove_file(self.config.library.thumbnail_path(file_id));
+                    let _ = fs::remove_file(self.config.library.transcoded_path(file_id));
+                }
+            }
+        }
+        {
+            let db = self.lock_db();
             let _ = db.execute(
                 "INSERT INTO meta (key, value) VALUES ('library_scanned', X'01')
                  ON CONFLICT(key) DO UPDATE SET value = X'01'",
@@ -1248,9 +1261,9 @@ impl HostState {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         match jobs.get(&row.file_id) {
-            Some(TranscodeJobState::Running) => "transcoding".to_string(),
-            Some(TranscodeJobState::Failed) => "failed".to_string(),
-            Some(TranscodeJobState::Done) => "ready".to_string(),
+            Some((TranscodeJobState::Running, _)) => "transcoding".to_string(),
+            Some((TranscodeJobState::Failed, _)) => "failed".to_string(),
+            Some((TranscodeJobState::Done, _)) => "ready".to_string(),
             None => "needed".to_string(),
         }
     }
@@ -1282,11 +1295,18 @@ impl HostState {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             match jobs.get(&row.file_id) {
-                Some(TranscodeJobState::Running) => return,
-                Some(TranscodeJobState::Failed) => return,
+                Some((TranscodeJobState::Running, _)) => return,
+                Some((TranscodeJobState::Failed, failed_at))
+                    if now_seconds() - *failed_at < 60 =>
+                {
+                    return;
+                }
                 _ => {}
             }
-            jobs.insert(row.file_id.clone(), TranscodeJobState::Running);
+            jobs.insert(
+                row.file_id.clone(),
+                (TranscodeJobState::Running, now_seconds()),
+            );
         }
         let state = Arc::clone(self);
         let source = self.config.library.video_dir.join(&row.relative_path);
@@ -1300,11 +1320,14 @@ impl HostState {
                 .unwrap_or_else(|error| error.into_inner());
             jobs.insert(
                 file_id,
-                if ok {
-                    TranscodeJobState::Done
-                } else {
-                    TranscodeJobState::Failed
-                },
+                (
+                    if ok {
+                        TranscodeJobState::Done
+                    } else {
+                        TranscodeJobState::Failed
+                    },
+                    now_seconds(),
+                ),
             );
         });
     }

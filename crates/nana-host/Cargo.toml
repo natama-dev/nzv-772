@@ -20,3 +20,5 @@ argon2.workspace = true
 nana-client = { path = "../nana-client" }
 tokio.workspace = true
 serde_json.workspace = true
+reqwest.workspace = true
+sha2.workspace = true

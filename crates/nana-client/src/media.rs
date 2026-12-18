@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::UNIX_EPOCH,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -705,8 +705,9 @@ async fn write_status(stream: &mut tokio::net::TcpStream, code: u16, text: &str)
     let _ = stream.write_all(response.as_bytes()).await;
 }
 
+#[cfg(test)]
 fn now_ms() -> i64 {
-    SystemTime::now()
+    std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)

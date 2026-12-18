@@ -15,6 +15,11 @@ jobs:
           git fetch --depth=1 origin ${{ github.sha }}
           git checkout FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          ffmpeg -version | head -1
       - run: cargo test --workspace
       - run: cargo build --release --workspace
   windows-host:
