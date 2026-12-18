@@ -199,6 +199,18 @@ impl<P: YoutubePlayer> YoutubeAdapter<P> {
         {
             return;
         }
+        if self.hidden {
+            if self.player.state() == PlayerState::Playing {
+                self.player.pause();
+            }
+            self.expect_playing = false;
+            return;
+        }
+        if self.player.state() == PlayerState::Ended
+            && self.loaded_item_id.as_deref() == Some(current.item_id.as_str())
+        {
+            return;
+        }
         let local = LocalPlayer {
             item_id: self.loaded_item_id.clone(),
             position_ms: self.player.position_ms(),
@@ -221,15 +233,10 @@ impl<P: YoutubePlayer> YoutubeAdapter<P> {
                 }
             }
             Correction::Play(position_ms) => {
-                if self.hidden {
-                    self.player.seek_to(position_ms);
-                    self.last_position_ms = position_ms;
-                } else {
-                    self.player.seek_to(position_ms);
-                    self.player.play();
-                    self.expect_playing = true;
-                    self.last_position_ms = position_ms;
-                }
+                self.player.seek_to(position_ms);
+                self.player.play();
+                self.expect_playing = true;
+                self.last_position_ms = position_ms;
             }
             Correction::Pause(position_ms) => {
                 self.player.pause();
@@ -244,9 +251,6 @@ impl<P: YoutubePlayer> YoutubeAdapter<P> {
                 self.last_position_ms = position_ms;
             }
             Correction::RateAdjust(rate_milli) => {
-                if self.hidden {
-                    return;
-                }
                 let chosen = self.nearest_rate(rate_milli);
                 if chosen == self.player.rate_milli() {
                     if let Some(shared_position) = engine.shared_position(local_now_ms) {
@@ -297,6 +301,7 @@ impl<P: YoutubePlayer> YoutubeAdapter<P> {
                     if self.expect_playing {
                         self.expect_playing = false;
                         let position = self.player.position_ms();
+                        self.last_position_ms = position;
                         engine.pause(local_now_ms, position).await;
                     }
                 }
@@ -335,6 +340,18 @@ impl<P: YoutubePlayer> YoutubeAdapter<P> {
                 + elapsed * self.player.rate_milli() as i64 / 1000;
             let actual = self.player.position_ms();
             if (actual - expected).abs() > SEEK_DETECT_THRESHOLD_MS {
+                engine.seek(local_now_ms, actual).await;
+                self.last_position_ms = actual;
+                self.last_poll_host_ms = host_now;
+            }
+        }
+        if !self.hidden
+            && self.player.state() == PlayerState::Paused
+            && self.loaded_item_id.is_some()
+            && self.out_of_luck.is_none()
+        {
+            let actual = self.player.position_ms();
+            if (actual - self.last_position_ms).abs() > SEEK_DETECT_THRESHOLD_MS {
                 engine.seek(local_now_ms, actual).await;
                 self.last_position_ms = actual;
                 self.last_poll_host_ms = host_now;

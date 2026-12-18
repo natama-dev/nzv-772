@@ -327,7 +327,12 @@ async fn drift_correction_and_clock_skew_compensation() {
         .a
         .add_queue_item(
             ItemKind::Youtube {
-                video_id: "abc123".to_string(),
+                video_id: "abc123XYZ09".to_string(),
+                channel_title: "Channel".to_string(),
+                thumbnail_url: String::new(),
+                embeddable: true,
+                region_blocked: false,
+                is_live: false,
             },
             "Clip",
             Some(300_000),
@@ -459,7 +464,12 @@ async fn queue_replicates_and_cross_removes_converge() {
         .b
         .add_queue_item(
             ItemKind::Youtube {
-                video_id: "z9".to_string(),
+                video_id: "z9000000001".to_string(),
+                channel_title: "Channel".to_string(),
+                thumbnail_url: String::new(),
+                embeddable: true,
+                region_blocked: false,
+                is_live: false,
             },
             "Z",
             None,
