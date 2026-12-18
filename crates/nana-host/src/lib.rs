@@ -1,3 +1,5 @@
+pub mod library;
+
 use argon2::{
     password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier},
     Argon2,
@@ -11,8 +13,18 @@ use axum::{
     Json, Router,
 };
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
+use library::{generate_thumbnail, probe_file, run_transcode, scan_video_dir, LibraryConfig};
 use nana_core::{
-    challenge_message, constant_time_eq, from_hex, normalize_username,
+    challenge_message, constant_time_eq, from_hex,
+    media::{
+        chunk_count_for, encrypt_media_chunk, encrypt_thumbnail, transcode_kind, valid_file_id,
+        valid_media_session_id, LibraryAddRequest, LibraryAddResponse, LibraryEntry,
+        LibraryKeyRequest, LibraryResponse, LibraryStatusResponse, MediaManifest,
+        MediaSessionEndRequest, MediaSessionKeyRequest, RescanResponse, TranscodeKind,
+        MAX_LIBRARY_ENTRIES, MAX_SOURCE_PATH_BYTES, MEDIA_CHUNK_SIZE, MEDIA_KEY_LEN,
+        MEDIA_NONCE_LEN, MEDIA_SESSION_TTL_SECS,
+    },
+    normalize_username,
     sync::{valid_blob_id, MAX_BLOBS_PER_RECIPIENT, MAX_BLOB_BYTES},
     to_hex, valid_display_name, valid_pairing_code, valid_password, BlobUploadResponse,
     HandshakeRequest, HandshakeResponse, KeyPackageResponse, KeyPackageUploadRequest,
@@ -28,7 +40,9 @@ use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    fmt,
+    fmt, fs,
+    io::{Read, Seek, SeekFrom},
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -45,6 +59,9 @@ pub struct HostConfig {
     pub reset_code_ttl_secs: u64,
     pub reset_max_attempts: u32,
     pub presence_window_secs: u64,
+    pub library: LibraryConfig,
+    pub media_rate_limit_max: u32,
+    pub media_session_ttl_secs: u64,
 }
 
 impl Default for HostConfig {
@@ -60,6 +77,9 @@ impl Default for HostConfig {
             reset_code_ttl_secs: 600,
             reset_max_attempts: 5,
             presence_window_secs: 45,
+            library: LibraryConfig::from_env(),
+            media_rate_limit_max: 1_200,
+            media_session_ttl_secs: MEDIA_SESSION_TTL_SECS,
         }
     }
 }
@@ -123,12 +143,44 @@ struct SessionInfo {
     account_id: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TranscodeJobState {
+    Running,
+    Done,
+    Failed,
+}
+
+struct MediaSessionState {
+    session_id: String,
+    key: [u8; MEDIA_KEY_LEN],
+    account_id: i64,
+    expires_at: i64,
+}
+
+#[derive(Debug, Clone)]
+struct LibraryRow {
+    file_id: String,
+    relative_path: String,
+    title: String,
+    extension: String,
+    size_bytes: u64,
+    duration_ms: Option<i64>,
+    width: Option<u32>,
+    height: Option<u32>,
+    video_codec: Option<String>,
+    audio_codec: Option<String>,
+}
+
 pub struct HostState {
     db: Mutex<Connection>,
     config: HostConfig,
     limiter: Mutex<RateLimiter>,
     host_signing_key: SigningKey,
     dummy_password_hash: String,
+    media_session: Mutex<Option<MediaSessionState>>,
+    library_key: Mutex<Option<[u8; MEDIA_KEY_LEN]>>,
+    media_limiter: Mutex<RateLimiter>,
+    transcode_jobs: Mutex<HashMap<String, TranscodeJobState>>,
 }
 
 impl HostState {
@@ -227,6 +279,20 @@ impl HostState {
                     recipient_account_id INTEGER NOT NULL REFERENCES accounts(id),
                     data BLOB NOT NULL,
                     created_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS library_files (
+                    file_id TEXT PRIMARY KEY,
+                    relative_path TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    extension TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    mtime_secs INTEGER NOT NULL,
+                    duration_ms INTEGER,
+                    width INTEGER,
+                    height INTEGER,
+                    video_codec TEXT,
+                    audio_codec TEXT,
+                    scanned_at INTEGER NOT NULL
                 );",
             )
             .map_err(db_error)?;
@@ -263,6 +329,10 @@ impl HostState {
             limiter: Mutex::new(RateLimiter::new()),
             host_signing_key,
             dummy_password_hash,
+            media_session: Mutex::new(None),
+            library_key: Mutex::new(None),
+            media_limiter: Mutex::new(RateLimiter::new()),
+            transcode_jobs: Mutex::new(HashMap::new()),
         })
     }
 
@@ -761,6 +831,556 @@ impl HostState {
         )
         .ok()
     }
+
+    fn media_rate_limited(&self, account_id: i64) -> bool {
+        let mut limiter = self
+            .media_limiter
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        limiter.limited(
+            &account_id.to_string(),
+            self.config.media_rate_limit_max,
+            self.config.media_rate_limit_max.saturating_mul(4),
+            self.config.rate_limit_window_secs,
+        )
+    }
+
+    pub fn rescan_library(&self) -> RescanResponse {
+        let video_dir = self.config.library.video_dir.clone();
+        let scanned = scan_video_dir(&video_dir);
+        let existing: HashMap<String, String> = {
+            let db = self.lock_db();
+            let mut map = HashMap::new();
+            if let Ok(mut statement) =
+                db.prepare("SELECT relative_path, file_id FROM library_files")
+            {
+                if let Ok(rows) = statement.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                }) {
+                    for row in rows.flatten() {
+                        map.insert(row.0, row.1);
+                    }
+                }
+            }
+            map
+        };
+        let mut added = 0u64;
+        let mut updated = 0u64;
+        let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for file in &scanned {
+            seen_paths.insert(file.relative_path.clone());
+            match existing.get(&file.relative_path) {
+                Some(old_id) if *old_id == file.file_id => {}
+                Some(_) => {
+                    updated += 1;
+                    self.index_library_file(file);
+                }
+                None => {
+                    added += 1;
+                    self.index_library_file(file);
+                }
+            }
+        }
+        let mut removed = 0u64;
+        {
+            let db = self.lock_db();
+            for (path, file_id) in &existing {
+                if !seen_paths.contains(path) {
+                    let _ = db.execute(
+                        "DELETE FROM library_files WHERE file_id = ?1",
+                        params![file_id],
+                    );
+                    removed += 1;
+                }
+            }
+            let _ = db.execute(
+                "INSERT INTO meta (key, value) VALUES ('library_scanned', X'01')
+                 ON CONFLICT(key) DO UPDATE SET value = X'01'",
+                [],
+            );
+        }
+        RescanResponse {
+            added,
+            removed,
+            updated,
+            total: scanned.len() as u64,
+        }
+    }
+
+    fn index_library_file(&self, file: &library::ScannedFile) {
+        let probe = self
+            .config
+            .library
+            .ffprobe
+            .as_ref()
+            .and_then(|ffprobe| probe_file(ffprobe, &file.absolute_path))
+            .unwrap_or_default();
+        {
+            let db = self.lock_db();
+            let _ = db.execute(
+                "INSERT INTO library_files
+                 (file_id, relative_path, title, extension, size_bytes, mtime_secs,
+                  duration_ms, width, height, video_codec, audio_codec, scanned_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(relative_path) DO UPDATE SET
+                  file_id = ?1, title = ?3, extension = ?4, size_bytes = ?5,
+                  mtime_secs = ?6, duration_ms = ?7, width = ?8, height = ?9,
+                  video_codec = ?10, audio_codec = ?11, scanned_at = ?12",
+                params![
+                    file.file_id,
+                    file.relative_path,
+                    file.title,
+                    file.extension,
+                    file.size_bytes as i64,
+                    file.mtime_secs,
+                    probe.duration_ms,
+                    probe.width.map(|value| value as i64),
+                    probe.height.map(|value| value as i64),
+                    probe.video_codec,
+                    probe.audio_codec,
+                    now_seconds()
+                ],
+            );
+        }
+        self.ensure_thumbnail(&file.file_id, &file.absolute_path, probe.duration_ms);
+    }
+
+    fn ensure_scanned(&self) {
+        let scanned = {
+            let db = self.lock_db();
+            db.query_row(
+                "SELECT COUNT(*) FROM meta WHERE key = 'library_scanned'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false)
+        };
+        if !scanned {
+            self.rescan_library();
+        }
+    }
+
+    fn library_row(&self, file_id: &str) -> Option<LibraryRow> {
+        let db = self.lock_db();
+        db.query_row(
+            "SELECT file_id, relative_path, title, extension, size_bytes, duration_ms,
+                    width, height, video_codec, audio_codec
+             FROM library_files WHERE file_id = ?1",
+            params![file_id],
+            |row| {
+                Ok(LibraryRow {
+                    file_id: row.get::<_, String>(0)?,
+                    relative_path: row.get::<_, String>(1)?,
+                    title: row.get::<_, String>(2)?,
+                    extension: row.get::<_, String>(3)?,
+                    size_bytes: row.get::<_, i64>(4)? as u64,
+                    duration_ms: row.get::<_, Option<i64>>(5)?,
+                    width: row.get::<_, Option<i64>>(6)?.map(|value| value as u32),
+                    height: row.get::<_, Option<i64>>(7)?.map(|value| value as u32),
+                    video_codec: row.get::<_, Option<String>>(8)?,
+                    audio_codec: row.get::<_, Option<String>>(9)?,
+                })
+            },
+        )
+        .ok()
+    }
+
+    fn library_entries(&self) -> Vec<LibraryEntry> {
+        self.ensure_scanned();
+        let rows: Vec<LibraryRow> = {
+            let db = self.lock_db();
+            let mut out = Vec::new();
+            if let Ok(mut statement) = db.prepare(
+                "SELECT file_id, relative_path, title, extension, size_bytes, duration_ms,
+                        width, height, video_codec, audio_codec
+                 FROM library_files ORDER BY relative_path LIMIT ?1",
+            ) {
+                if let Ok(mapped) = statement.query_map(
+                    params![MAX_LIBRARY_ENTRIES as i64],
+                    |row| {
+                        Ok(LibraryRow {
+                            file_id: row.get::<_, String>(0)?,
+                            relative_path: row.get::<_, String>(1)?,
+                            title: row.get::<_, String>(2)?,
+                            extension: row.get::<_, String>(3)?,
+                            size_bytes: row.get::<_, i64>(4)? as u64,
+                            duration_ms: row.get::<_, Option<i64>>(5)?,
+                            width: row.get::<_, Option<i64>>(6)?.map(|value| value as u32),
+                            height: row.get::<_, Option<i64>>(7)?.map(|value| value as u32),
+                            video_codec: row.get::<_, Option<String>>(8)?,
+                            audio_codec: row.get::<_, Option<String>>(9)?,
+                        })
+                    },
+                ) {
+                    out = mapped.flatten().collect();
+                }
+            }
+            out
+        };
+        rows.into_iter()
+            .map(|row| {
+                let kind = transcode_kind(
+                    &row.extension,
+                    row.video_codec.as_deref(),
+                    row.audio_codec.as_deref(),
+                );
+                LibraryEntry {
+                    has_thumbnail: self
+                        .config
+                        .library
+                        .thumbnail_path(&row.file_id)
+                        .is_file(),
+                    file_id: row.file_id,
+                    title: row.title,
+                    duration_ms: row.duration_ms,
+                    size_bytes: row.size_bytes,
+                    width: row.width,
+                    height: row.height,
+                    video_codec: row.video_codec,
+                    audio_codec: row.audio_codec,
+                    needs_transcode: kind != TranscodeKind::None,
+                }
+            })
+            .collect()
+    }
+
+    pub fn library_status(&self) -> LibraryStatusResponse {
+        self.ensure_scanned();
+        let video_count = {
+            let db = self.lock_db();
+            db.query_row("SELECT COUNT(*) FROM library_files", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap_or(0) as u64
+        };
+        LibraryStatusResponse {
+            folder_ok: self.config.library.video_dir.is_dir(),
+            video_count,
+            ffmpeg_available: self.config.library.ffmpeg.is_some(),
+            ffprobe_available: self.config.library.ffprobe.is_some(),
+        }
+    }
+
+    pub fn add_library_file(&self, request: &LibraryAddRequest) -> Option<String> {
+        if request.source_path.len() > MAX_SOURCE_PATH_BYTES {
+            return None;
+        }
+        let source = fs::canonicalize(&request.source_path).ok()?;
+        if !source.is_file() {
+            return None;
+        }
+        let extension = source
+            .extension()
+            .and_then(|value| value.to_str())
+            .filter(|extension| nana_core::media::is_video_extension(extension))?;
+        let _ = extension;
+        let file_name = source.file_name()?.to_os_string();
+        let video_dir = &self.config.library.video_dir;
+        fs::create_dir_all(video_dir).ok()?;
+        let canonical_dir = fs::canonicalize(video_dir).ok()?;
+        let destination = canonical_dir.join(&file_name);
+        if destination.exists() {
+            return None;
+        }
+        if source == destination {
+            return None;
+        }
+        if request.move_file {
+            if fs::rename(&source, &destination).is_err() {
+                fs::copy(&source, &destination).ok()?;
+                fs::remove_file(&source).ok()?;
+            }
+        } else {
+            fs::copy(&source, &destination).ok()?;
+        }
+        let scanned = scan_video_dir(&canonical_dir);
+        let relative = destination
+            .strip_prefix(&canonical_dir)
+            .ok()?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let file = scanned
+            .into_iter()
+            .find(|candidate| candidate.relative_path == relative)?;
+        self.index_library_file(&file);
+        Some(file.file_id)
+    }
+
+    fn ensure_thumbnail(&self, file_id: &str, source: &std::path::Path, duration_ms: Option<i64>) {
+        let destination = self.config.library.thumbnail_path(file_id);
+        if destination.is_file() {
+            return;
+        }
+        if let Some(ffmpeg) = &self.config.library.ffmpeg {
+            generate_thumbnail(ffmpeg, source, &destination, duration_ms);
+        }
+    }
+
+    fn thumbnail_ciphertext(&self, file_id: &str) -> Option<Vec<u8>> {
+        let key = {
+            let guard = self
+                .library_key
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            (*guard)?
+        };
+        let row = self.library_row(file_id)?;
+        let source = self.config.library.video_dir.join(&row.relative_path);
+        self.ensure_thumbnail(file_id, &source, row.duration_ms);
+        let plaintext = fs::read(self.config.library.thumbnail_path(file_id)).ok()?;
+        let nonce_bytes = random_bytes(MEDIA_NONCE_LEN)?;
+        let mut nonce = [0u8; MEDIA_NONCE_LEN];
+        nonce.copy_from_slice(&nonce_bytes);
+        encrypt_thumbnail(&key, file_id, &nonce, &plaintext).ok()
+    }
+
+    fn set_library_key(&self, key_hex: &str) -> bool {
+        let key = match from_hex(key_hex) {
+            Some(bytes) if bytes.len() == MEDIA_KEY_LEN => bytes,
+            _ => return false,
+        };
+        let mut stored = [0u8; MEDIA_KEY_LEN];
+        stored.copy_from_slice(&key);
+        let mut guard = self
+            .library_key
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *guard = Some(stored);
+        true
+    }
+
+    fn set_media_key(&self, account_id: i64, request: &MediaSessionKeyRequest) -> bool {
+        if !valid_media_session_id(&request.session_id) {
+            return false;
+        }
+        let key = match from_hex(&request.key_hex) {
+            Some(bytes) if bytes.len() == MEDIA_KEY_LEN => bytes,
+            _ => return false,
+        };
+        let mut stored = [0u8; MEDIA_KEY_LEN];
+        stored.copy_from_slice(&key);
+        let mut guard = self
+            .media_session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *guard = Some(MediaSessionState {
+            session_id: request.session_id.clone(),
+            key: stored,
+            account_id,
+            expires_at: now_seconds() + self.config.media_session_ttl_secs as i64,
+        });
+        true
+    }
+
+    fn clear_media_key(&self, account_id: i64, session_id: &str) -> bool {
+        let mut guard = self
+            .media_session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let allowed = match guard.as_ref() {
+            Some(session) if session.session_id == session_id => {
+                session.account_id == account_id
+                    || self.partner_account(session.account_id) == Some(account_id)
+            }
+            _ => false,
+        };
+        if allowed {
+            *guard = None;
+        }
+        allowed
+    }
+
+    fn active_media_session(&self) -> Option<(String, [u8; MEDIA_KEY_LEN])> {
+        let mut guard = self
+            .media_session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let session = guard.as_ref()?;
+        if session.expires_at <= now_seconds() {
+            *guard = None;
+            return None;
+        }
+        Some((session.session_id.clone(), session.key))
+    }
+
+    fn served_path(&self, row: &LibraryRow) -> Option<(PathBuf, TranscodeKind)> {
+        let kind = transcode_kind(
+            &row.extension,
+            row.video_codec.as_deref(),
+            row.audio_codec.as_deref(),
+        );
+        match kind {
+            TranscodeKind::None => Some((
+                self.config.library.video_dir.join(&row.relative_path),
+                kind,
+            )),
+            _ => {
+                let transcoded = self.config.library.transcoded_path(&row.file_id);
+                if transcoded.is_file() {
+                    Some((transcoded, kind))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn transcode_state(&self, row: &LibraryRow) -> String {
+        let kind = transcode_kind(
+            &row.extension,
+            row.video_codec.as_deref(),
+            row.audio_codec.as_deref(),
+        );
+        if kind == TranscodeKind::None {
+            return "ready".to_string();
+        }
+        if self
+            .config
+            .library
+            .transcoded_path(&row.file_id)
+            .is_file()
+        {
+            return "ready".to_string();
+        }
+        let jobs = self
+            .transcode_jobs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match jobs.get(&row.file_id) {
+            Some(TranscodeJobState::Running) => "transcoding".to_string(),
+            Some(TranscodeJobState::Failed) => "failed".to_string(),
+            Some(TranscodeJobState::Done) => "ready".to_string(),
+            None => "needed".to_string(),
+        }
+    }
+
+    fn start_transcode_if_needed(self: &Arc<Self>, row: &LibraryRow) {
+        let kind = transcode_kind(
+            &row.extension,
+            row.video_codec.as_deref(),
+            row.audio_codec.as_deref(),
+        );
+        if kind == TranscodeKind::None {
+            return;
+        }
+        if self
+            .config
+            .library
+            .transcoded_path(&row.file_id)
+            .is_file()
+        {
+            return;
+        }
+        let ffmpeg = match &self.config.library.ffmpeg {
+            Some(ffmpeg) => ffmpeg.clone(),
+            None => return,
+        };
+        {
+            let mut jobs = self
+                .transcode_jobs
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match jobs.get(&row.file_id) {
+                Some(TranscodeJobState::Running) => return,
+                Some(TranscodeJobState::Failed) => return,
+                _ => {}
+            }
+            jobs.insert(row.file_id.clone(), TranscodeJobState::Running);
+        }
+        let state = Arc::clone(self);
+        let source = self.config.library.video_dir.join(&row.relative_path);
+        let destination = self.config.library.transcoded_path(&row.file_id);
+        let file_id = row.file_id.clone();
+        std::thread::spawn(move || {
+            let ok = run_transcode(&ffmpeg, &source, &destination, kind);
+            let mut jobs = state
+                .transcode_jobs
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            jobs.insert(
+                file_id,
+                if ok {
+                    TranscodeJobState::Done
+                } else {
+                    TranscodeJobState::Failed
+                },
+            );
+        });
+    }
+
+    fn media_manifest(self: &Arc<Self>, file_id: &str) -> Option<MediaManifest> {
+        let (session_id, _) = self.active_media_session()?;
+        let row = self.library_row(file_id)?;
+        self.start_transcode_if_needed(&row);
+        let state = self.transcode_state(&row);
+        let kind = transcode_kind(
+            &row.extension,
+            row.video_codec.as_deref(),
+            row.audio_codec.as_deref(),
+        );
+        let (total_size, chunk_count, stream_format, video_codec, audio_codec) = if state == "ready"
+        {
+            let (path, _) = self.served_path(&row)?;
+            let size = fs::metadata(&path).ok()?.len();
+            if kind == TranscodeKind::None {
+                (
+                    size,
+                    chunk_count_for(size, MEDIA_CHUNK_SIZE),
+                    "original".to_string(),
+                    row.video_codec.clone(),
+                    row.audio_codec.clone(),
+                )
+            } else {
+                (
+                    size,
+                    chunk_count_for(size, MEDIA_CHUNK_SIZE),
+                    "mp4".to_string(),
+                    Some("h264".to_string()),
+                    Some("aac".to_string()),
+                )
+            }
+        } else {
+            (
+                0,
+                0,
+                "mp4".to_string(),
+                row.video_codec.clone(),
+                row.audio_codec.clone(),
+            )
+        };
+        Some(MediaManifest {
+            file_id: row.file_id.clone(),
+            session_id,
+            total_size,
+            chunk_size: MEDIA_CHUNK_SIZE,
+            chunk_count,
+            duration_ms: row.duration_ms,
+            video_codec,
+            audio_codec,
+            transcode_state: state,
+            stream_format,
+        })
+    }
+
+    fn media_chunk(&self, file_id: &str, chunk_index: u64) -> Option<Vec<u8>> {
+        let (session_id, key) = self.active_media_session()?;
+        let row = self.library_row(file_id)?;
+        let (path, _) = self.served_path(&row)?;
+        let total_size = fs::metadata(&path).ok()?.len();
+        let chunk_count = chunk_count_for(total_size, MEDIA_CHUNK_SIZE);
+        if chunk_index >= chunk_count {
+            return None;
+        }
+        let offset = chunk_index.checked_mul(MEDIA_CHUNK_SIZE)?;
+        let mut file = fs::File::open(&path).ok()?;
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let remaining = total_size - offset;
+        let read_len = remaining.min(MEDIA_CHUNK_SIZE) as usize;
+        let mut plaintext = vec![0u8; read_len];
+        file.read_exact(&mut plaintext).ok()?;
+        encrypt_media_chunk(&key, &session_id, file_id, chunk_index, &plaintext).ok()
+    }
 }
 
 pub fn build_router(state: Arc<HostState>) -> Router {
@@ -791,6 +1411,18 @@ pub fn build_router(state: Arc<HostState>) -> Router {
                 .delete(blob_delete)
                 .layer(DefaultBodyLimit::max(MAX_BLOB_BYTES + 65_536)),
         )
+        .route("/library", get(library_list))
+        .route("/library/status", get(library_status))
+        .route("/library/rescan", post(library_rescan))
+        .route("/library/add", post(library_add))
+        .route("/library/key", post(library_key))
+        .route("/library/{file_id}/thumbnail", get(library_thumbnail))
+        .route(
+            "/media/session-key",
+            post(media_session_key).delete(media_session_end),
+        )
+        .route("/media/{file_id}/manifest", get(media_manifest))
+        .route("/media/{file_id}/chunk/{index}", get(media_chunk))
         .fallback(generic_fallback)
         .method_not_allowed_fallback(generic_fallback)
         .with_state(state)
@@ -1442,6 +2074,194 @@ async fn blob_delete(
         status: "ok".to_string(),
     })
     .into_response()
+}
+
+async fn library_list(State(state): State<Arc<HostState>>, headers: HeaderMap) -> Response {
+    if account_session(&state, &headers).is_none() {
+        return generic_error();
+    }
+    Json(LibraryResponse {
+        entries: state.library_entries(),
+    })
+    .into_response()
+}
+
+async fn library_status(State(state): State<Arc<HostState>>, headers: HeaderMap) -> Response {
+    if account_session(&state, &headers).is_none() {
+        return generic_error();
+    }
+    Json(state.library_status()).into_response()
+}
+
+async fn library_rescan(State(state): State<Arc<HostState>>, headers: HeaderMap) -> Response {
+    let account_id = match account_session(&state, &headers) {
+        Some((account_id, _)) => account_id,
+        None => return generic_error(),
+    };
+    if state.media_rate_limited(account_id) {
+        return generic_error();
+    }
+    Json(state.rescan_library()).into_response()
+}
+
+async fn library_add(
+    State(state): State<Arc<HostState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if account_session(&state, &headers).is_none() {
+        return generic_error();
+    }
+    let request: LibraryAddRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => return generic_error(),
+    };
+    match state.add_library_file(&request) {
+        Some(file_id) => Json(LibraryAddResponse { file_id }).into_response(),
+        None => generic_error(),
+    }
+}
+
+async fn library_key(
+    State(state): State<Arc<HostState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if account_session(&state, &headers).is_none() {
+        return generic_error();
+    }
+    let request: LibraryKeyRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => return generic_error(),
+    };
+    if !state.set_library_key(&request.key_hex) {
+        return generic_error();
+    }
+    Json(StatusResponse {
+        status: "ok".to_string(),
+    })
+    .into_response()
+}
+
+async fn library_thumbnail(
+    State(state): State<Arc<HostState>>,
+    headers: HeaderMap,
+    Path(file_id): Path<String>,
+) -> Response {
+    let account_id = match account_session(&state, &headers) {
+        Some((account_id, _)) => account_id,
+        None => return generic_error(),
+    };
+    if state.media_rate_limited(account_id) {
+        return generic_error();
+    }
+    if !valid_file_id(&file_id) {
+        return generic_error();
+    }
+    match state.thumbnail_ciphertext(&file_id) {
+        Some(bytes) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            bytes,
+        )
+            .into_response(),
+        None => generic_error(),
+    }
+}
+
+async fn media_session_key(
+    State(state): State<Arc<HostState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account_id = match account_session(&state, &headers) {
+        Some((account_id, _)) => account_id,
+        None => return generic_error(),
+    };
+    let request: MediaSessionKeyRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => return generic_error(),
+    };
+    if !state.set_media_key(account_id, &request) {
+        return generic_error();
+    }
+    Json(StatusResponse {
+        status: "ok".to_string(),
+    })
+    .into_response()
+}
+
+async fn media_session_end(
+    State(state): State<Arc<HostState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account_id = match account_session(&state, &headers) {
+        Some((account_id, _)) => account_id,
+        None => return generic_error(),
+    };
+    let request: MediaSessionEndRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => return generic_error(),
+    };
+    if !state.clear_media_key(account_id, &request.session_id) {
+        return generic_error();
+    }
+    Json(StatusResponse {
+        status: "ok".to_string(),
+    })
+    .into_response()
+}
+
+async fn media_manifest(
+    State(state): State<Arc<HostState>>,
+    headers: HeaderMap,
+    Path(file_id): Path<String>,
+) -> Response {
+    let account_id = match account_session(&state, &headers) {
+        Some((account_id, _)) => account_id,
+        None => return generic_error(),
+    };
+    if state.media_rate_limited(account_id) {
+        return generic_error();
+    }
+    if !valid_file_id(&file_id) {
+        return generic_error();
+    }
+    match state.media_manifest(&file_id) {
+        Some(manifest) => Json(manifest).into_response(),
+        None => generic_error(),
+    }
+}
+
+async fn media_chunk(
+    State(state): State<Arc<HostState>>,
+    headers: HeaderMap,
+    Path((file_id, index)): Path<(String, String)>,
+) -> Response {
+    let account_id = match account_session(&state, &headers) {
+        Some((account_id, _)) => account_id,
+        None => return generic_error(),
+    };
+    if state.media_rate_limited(account_id) {
+        return generic_error();
+    }
+    if !valid_file_id(&file_id) {
+        return generic_error();
+    }
+    let chunk_index: u64 = match index.parse() {
+        Ok(index) => index,
+        Err(_) => return generic_error(),
+    };
+    match state.media_chunk(&file_id, chunk_index) {
+        Some(bytes) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            bytes,
+        )
+            .into_response(),
+        None => generic_error(),
+    }
 }
 
 async fn generic_fallback() -> Response {

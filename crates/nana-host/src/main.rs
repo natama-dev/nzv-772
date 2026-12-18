@@ -1,4 +1,4 @@
-use nana_core::from_hex;
+use nana_core::{from_hex, media::LibraryAddRequest};
 use nana_host::{build_router, HostConfig, HostState};
 use std::{env, net::SocketAddr, process::ExitCode, sync::Arc};
 
@@ -9,6 +9,9 @@ async fn main() -> ExitCode {
         Some("pair") => pair_device(args.get(2)),
         Some("pairing-window") => pairing_window(),
         Some("reset-password") => reset_password(args.get(2)),
+        Some("library-scan") => library_scan(),
+        Some("library-status") => library_status(),
+        Some("library-add") => library_add(args.get(2), args.get(3)),
         _ => serve().await,
     }
 }
@@ -89,6 +92,73 @@ fn reset_password(username: Option<&String>) -> ExitCode {
         }
         None => {
             eprintln!("account not found");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn library_scan() -> ExitCode {
+    let state = match open_state() {
+        Ok(state) => state,
+        Err(message) => {
+            eprintln!("{}", message);
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = state.rescan_library();
+    match serde_json::to_string(&result) {
+        Ok(text) => {
+            println!("{}", text);
+            ExitCode::SUCCESS
+        }
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+fn library_status() -> ExitCode {
+    let state = match open_state() {
+        Ok(state) => state,
+        Err(message) => {
+            eprintln!("{}", message);
+            return ExitCode::FAILURE;
+        }
+    };
+    let status = state.library_status();
+    match serde_json::to_string(&status) {
+        Ok(text) => {
+            println!("{}", text);
+            ExitCode::SUCCESS
+        }
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+fn library_add(source: Option<&String>, mode: Option<&String>) -> ExitCode {
+    let source = match source {
+        Some(value) => value.clone(),
+        None => {
+            eprintln!("usage: nana-host library-add <path> [--move]");
+            return ExitCode::FAILURE;
+        }
+    };
+    let state = match open_state() {
+        Ok(state) => state,
+        Err(message) => {
+            eprintln!("{}", message);
+            return ExitCode::FAILURE;
+        }
+    };
+    let request = LibraryAddRequest {
+        source_path: source,
+        move_file: mode.map(|value| value == "--move").unwrap_or(false),
+    };
+    match state.add_library_file(&request) {
+        Some(file_id) => {
+            println!("{}", file_id);
+            ExitCode::SUCCESS
+        }
+        None => {
+            eprintln!("library add failed");
             ExitCode::FAILURE
         }
     }
