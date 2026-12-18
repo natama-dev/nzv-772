@@ -3,7 +3,7 @@ use nana_client::{
     sync::{Correction, LocalPlayer},
     AccountSession, DeviceKeypair, NanaClient,
 };
-use nana_core::{sync::ItemKind, GENERIC_ERROR_BODY};
+use nana_core::{media::file_id_for, sync::ItemKind, GENERIC_ERROR_BODY};
 use nana_host::{build_router, HostConfig, HostState};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -273,7 +273,7 @@ async fn play_pause_seek_reflected_on_partner() {
         .a
         .add_queue_item(
             ItemKind::Local {
-                file_id: "movie-1".to_string(),
+                file_id: file_id_for("movie-1.mp4", 1, 1),
             },
             "Movie One",
             Some(7_200_000),
@@ -404,7 +404,7 @@ async fn buffering_partner_catches_up_without_pausing_other() {
         .a
         .add_queue_item(
             ItemKind::Local {
-                file_id: "movie-1".to_string(),
+                file_id: file_id_for("movie-1.mp4", 1, 1),
             },
             "Movie One",
             Some(7_200_000),
@@ -444,7 +444,7 @@ async fn queue_replicates_and_cross_removes_converge() {
         .a
         .add_queue_item(
             ItemKind::Local {
-                file_id: "x".to_string(),
+                file_id: file_id_for("x.mp4", 1, 1),
             },
             "X",
             None,
@@ -454,7 +454,7 @@ async fn queue_replicates_and_cross_removes_converge() {
         .a
         .add_queue_item(
             ItemKind::Local {
-                file_id: "y".to_string(),
+                file_id: file_id_for("y.mp4", 1, 1),
             },
             "Y",
             None,
@@ -487,7 +487,7 @@ async fn queue_replicates_and_cross_removes_converge() {
         .b
         .add_queue_item(
             ItemKind::Local {
-                file_id: "w".to_string(),
+                file_id: file_id_for("w.mp4", 1, 1),
             },
             "W",
             None,
@@ -508,7 +508,7 @@ async fn skip_requires_partner_approval_and_expires() {
         items.push(
             h.a.add_queue_item(
                 ItemKind::Local {
-                    file_id: name.to_string(),
+                    file_id: file_id_for(&format!("{}.mp4", name), 1, 1),
                 },
                 name,
                 Some(600_000),
@@ -580,7 +580,7 @@ async fn session_lifecycle_keys_and_resume() {
         .a
         .add_queue_item(
             ItemKind::Local {
-                file_id: "movie-1".to_string(),
+                file_id: file_id_for("movie-1.mp4", 1, 1),
             },
             "Movie One",
             Some(7_200_000),
@@ -844,7 +844,7 @@ async fn simultaneous_session_starts_converge_to_one() {
         .a
         .add_queue_item(
             ItemKind::Local {
-                file_id: "movie-1".to_string(),
+                file_id: file_id_for("movie-1.mp4", 1, 1),
             },
             "Movie One",
             Some(600_000),
@@ -890,7 +890,7 @@ async fn joiner_receives_current_playback_on_join() {
         .a
         .add_queue_item(
             ItemKind::Local {
-                file_id: "movie-1".to_string(),
+                file_id: file_id_for("movie-1.mp4", 1, 1),
             },
             "Movie One",
             Some(600_000),
