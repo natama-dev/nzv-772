@@ -231,7 +231,12 @@ jobs:
           fi
           echo "gradle_root=$gradle_root" >> "$GITHUB_ENV"
           mkdir -p "$gradle_root/app/src/main/jniLibs/arm64-v8a"
+          if [ ! -f cloudflared-artifact/libcloudflared.so ]; then
+            python3 -c "import os; print('::error title=cloudflared artifact missing::' + str([os.path.join(r, f) for r, _, fs in os.walk('cloudflared-artifact') for f in fs]))"
+            exit 1
+          fi
           cp cloudflared-artifact/libcloudflared.so "$gradle_root/app/src/main/jniLibs/arm64-v8a/libcloudflared.so"
+          rm -rf "$gradle_root/app/build/outputs/apk"
           if [ ! -f "$gradle_root/app/src/main/jniLibs/arm64-v8a/libmain.so" ]; then
             main_so="$(find target/aarch64-linux-android -name 'libnana_host_app.so' -type f | head -1)"
             if [ -n "$main_so" ]; then
@@ -257,6 +262,7 @@ jobs:
           fi
           mkdir -p dist
           cp "$apk_path" dist/nana-host-unsigned.apk
+          python3 -c "import subprocess; out=subprocess.run(['unzip','-l','dist/nana-host-unsigned.apk'],capture_output=True,text=True).stdout; libs=[l for l in out.splitlines() if 'lib/' in l]; print('::notice title=host apk libs::' + '%0A'.join(libs))"
           unzip -l dist/nana-host-unsigned.apk | grep -q "lib/arm64-v8a/libcloudflared.so" || { echo "::error title=libcloudflared missing::libcloudflared.so missing from host apk"; exit 1; }
           unzip -l dist/nana-host-unsigned.apk | grep -q "lib/arm64-v8a/libmain.so" || { echo "::error title=libmain missing::libmain.so missing from host apk"; exit 1; }
           NANA_REQUIRED_PERMISSIONS="INTERNET POST_NOTIFICATIONS WAKE_LOCK FOREGROUND_SERVICE FOREGROUND_SERVICE_DATA_SYNC REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" scripts/android-static-check.sh dist/nana-host-unsigned.apk com.nanaimut.host
