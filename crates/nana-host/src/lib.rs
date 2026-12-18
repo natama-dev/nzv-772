@@ -1,4 +1,5 @@
 pub mod library;
+pub mod youtube;
 
 use argon2::{
     password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier},
@@ -26,7 +27,11 @@ use nana_core::{
     },
     normalize_username,
     sync::{valid_blob_id, MAX_BLOBS_PER_RECIPIENT, MAX_BLOB_BYTES},
-    to_hex, valid_display_name, valid_pairing_code, valid_password, BlobUploadResponse,
+    to_hex, valid_display_name, valid_pairing_code, valid_password,
+    youtube::{
+        youtube_error_body, YoutubeResolveRequest, YoutubeResolveResponse, YoutubeSearchRequest,
+    },
+    BlobUploadResponse,
     HandshakeRequest, HandshakeResponse, KeyPackageResponse, KeyPackageUploadRequest,
     LoginRequest, LoginResponse, MlsAckRequest, MlsInboxResponse, MlsMessageEntry,
     MlsSendRequest, PairRequest, PairResponse, PartnerInfoResponse,
@@ -62,6 +67,7 @@ pub struct HostConfig {
     pub library: LibraryConfig,
     pub media_rate_limit_max: u32,
     pub media_session_ttl_secs: u64,
+    pub youtube: youtube::YoutubeConfig,
 }
 
 impl Default for HostConfig {
@@ -80,6 +86,7 @@ impl Default for HostConfig {
             library: LibraryConfig::from_env(),
             media_rate_limit_max: 1_200,
             media_session_ttl_secs: MEDIA_SESSION_TTL_SECS,
+            youtube: youtube::YoutubeConfig::default(),
         }
     }
 }
@@ -181,22 +188,33 @@ pub struct HostState {
     library_key: Mutex<Option<[u8; MEDIA_KEY_LEN]>>,
     media_limiter: Mutex<RateLimiter>,
     transcode_jobs: Mutex<HashMap<String, (TranscodeJobState, i64)>>,
+    youtube_key: Mutex<Option<String>>,
+    youtube_key_path: Option<PathBuf>,
+    youtube_http: reqwest::Client,
 }
 
 impl HostState {
     pub fn open(path: &str, config: HostConfig) -> Result<Self, HostError> {
         let connection =
             Connection::open(path).map_err(|error| HostError::Database(error.to_string()))?;
-        Self::from_connection(connection, config)
+        let key_path = std::path::Path::new(path)
+            .parent()
+            .map(|parent| parent.join("youtube-api-key"))
+            .or_else(|| Some(PathBuf::from("youtube-api-key")));
+        Self::from_connection(connection, config, key_path)
     }
 
     pub fn in_memory(config: HostConfig) -> Result<Self, HostError> {
         let connection = Connection::open_in_memory()
             .map_err(|error| HostError::Database(error.to_string()))?;
-        Self::from_connection(connection, config)
+        Self::from_connection(connection, config, None)
     }
 
-    fn from_connection(connection: Connection, config: HostConfig) -> Result<Self, HostError> {
+    fn from_connection(
+        connection: Connection,
+        config: HostConfig,
+        youtube_key_path: Option<PathBuf>,
+    ) -> Result<Self, HostError> {
         let db_error = |error: rusqlite::Error| HostError::Database(error.to_string());
         connection
             .execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")
@@ -293,6 +311,21 @@ impl HostState {
                     video_codec TEXT,
                     audio_codec TEXT,
                     scanned_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS yt_search_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    response_json TEXT NOT NULL,
+                    fetched_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS yt_video_cache (
+                    video_id TEXT PRIMARY KEY,
+                    video_json TEXT NOT NULL,
+                    fetched_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS yt_quota (
+                    day TEXT PRIMARY KEY,
+                    search_calls INTEGER NOT NULL DEFAULT 0,
+                    units INTEGER NOT NULL DEFAULT 0
                 );",
             )
             .map_err(db_error)?;
@@ -323,6 +356,10 @@ impl HostState {
             &random_bytes(16).ok_or(HostError::Randomness)?,
         ))
         .ok_or(HostError::Randomness)?;
+        let youtube_key = youtube::load_youtube_key(
+            &config.youtube.api_key,
+            youtube_key_path.as_deref(),
+        );
         Ok(Self {
             db: Mutex::new(connection),
             config,
@@ -333,6 +370,9 @@ impl HostState {
             library_key: Mutex::new(None),
             media_limiter: Mutex::new(RateLimiter::new()),
             transcode_jobs: Mutex::new(HashMap::new()),
+            youtube_key: Mutex::new(youtube_key),
+            youtube_key_path,
+            youtube_http: reqwest::Client::new(),
         })
     }
 
@@ -1446,6 +1486,9 @@ pub fn build_router(state: Arc<HostState>) -> Router {
         )
         .route("/media/{file_id}/manifest", get(media_manifest))
         .route("/media/{file_id}/chunk/{index}", get(media_chunk))
+        .route("/youtube/search", post(youtube_search))
+        .route("/youtube/resolve", post(youtube_resolve))
+        .route("/youtube/status", get(youtube_status))
         .fallback(generic_fallback)
         .method_not_allowed_fallback(generic_fallback)
         .with_state(state)
@@ -2285,6 +2328,72 @@ async fn media_chunk(
             .into_response(),
         None => generic_error(),
     }
+}
+
+fn youtube_typed_error(error: youtube::YoutubeServiceError) -> Response {
+    eprintln!("youtube request failed reason={}", error.code());
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        youtube_error_body(error.code()),
+    )
+        .into_response()
+}
+
+async fn youtube_search(
+    State(state): State<Arc<HostState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account_id = match account_session(&state, &headers) {
+        Some((account_id, _)) => account_id,
+        None => return generic_error(),
+    };
+    if state.media_rate_limited(account_id) {
+        return generic_error();
+    }
+    let request: YoutubeSearchRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => return generic_error(),
+    };
+    match state
+        .youtube_search(&request.query, request.page_token.as_deref())
+        .await
+    {
+        Ok(response) => Json(response).into_response(),
+        Err(youtube::YoutubeServiceError::Invalid) => generic_error(),
+        Err(error) => youtube_typed_error(error),
+    }
+}
+
+async fn youtube_resolve(
+    State(state): State<Arc<HostState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account_id = match account_session(&state, &headers) {
+        Some((account_id, _)) => account_id,
+        None => return generic_error(),
+    };
+    if state.media_rate_limited(account_id) {
+        return generic_error();
+    }
+    let request: YoutubeResolveRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => return generic_error(),
+    };
+    match state.youtube_resolve(&request.url_or_id).await {
+        Ok(video) => Json(YoutubeResolveResponse { video }).into_response(),
+        Err(youtube::YoutubeServiceError::Invalid) => generic_error(),
+        Err(error) => youtube_typed_error(error),
+    }
+}
+
+async fn youtube_status(State(state): State<Arc<HostState>>, headers: HeaderMap) -> Response {
+    if account_session(&state, &headers).is_none() {
+        return generic_error();
+    }
+    Json(state.youtube_status()).into_response()
 }
 
 async fn generic_fallback() -> Response {

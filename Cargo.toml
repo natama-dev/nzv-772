@@ -17,7 +17,7 @@ ed25519-dalek = "3.0.0"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 getrandom = "0.3"
 sha2 = "0.10"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "query"] }
 nana-core = { path = "crates/nana-core" }
 argon2 = "0.6.0"
 openmls = "0.9.2"

@@ -12,6 +12,7 @@ async fn main() -> ExitCode {
         Some("library-scan") => library_scan(),
         Some("library-status") => library_status(),
         Some("library-add") => library_add(args.get(2), args.get(3)),
+        Some("youtube-key") => youtube_key(args.get(2)),
         _ => serve().await,
     }
 }
@@ -159,6 +160,45 @@ fn library_add(source: Option<&String>, mode: Option<&String>) -> ExitCode {
         }
         None => {
             eprintln!("library add failed");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn youtube_key(action: Option<&String>) -> ExitCode {
+    let state = match open_state() {
+        Ok(state) => state,
+        Err(message) => {
+            eprintln!("{}", message);
+            return ExitCode::FAILURE;
+        }
+    };
+    match action.map(String::as_str) {
+        Some("set") => {
+            let mut input = String::new();
+            use std::io::Read;
+            if std::io::stdin().read_to_string(&mut input).is_err() {
+                eprintln!("could not read key from stdin");
+                return ExitCode::FAILURE;
+            }
+            if state.set_youtube_api_key(input.trim()) {
+                println!("youtube api key stored");
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("invalid youtube api key");
+                ExitCode::FAILURE
+            }
+        }
+        Some("status") => {
+            if state.youtube_key_configured() {
+                println!("configured");
+            } else {
+                println!("not configured");
+            }
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!("usage: nana-host youtube-key <set|status>");
             ExitCode::FAILURE
         }
     }
