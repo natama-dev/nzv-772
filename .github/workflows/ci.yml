@@ -196,32 +196,58 @@ jobs:
         with:
           name: libcloudflared
           path: cloudflared-artifact
-      - name: Bundle unsigned host APK
+      - name: Build host android project with dx
+        if: steps.hostapp.outputs.present == 'true'
+        shell: bash
+        run: |
+          set +e
+          (cd apps/nana-host-app && dx build --platform android --release --verbose) > dx-build.log 2>&1
+          code=$?
+          tail -60 dx-build.log
+          if [ "$code" -ne 0 ]; then
+            python3 -c "import sys; data=open('dx-build.log').read()[-6000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=dx build host failed::' + data)"
+            exit "$code"
+          fi
+      - name: Assemble host APK with gradle
+        if: steps.hostapp.outputs.present == 'true'
+        shell: bash
+        run: |
+          set +e
+          gradle_root="$(dirname "$(find target/dx -name gradlew -type f | head -1)")"
+          if [ -z "$gradle_root" ] || [ ! -f "$gradle_root/gradlew" ]; then
+            echo "::error title=host gradle project missing::dx build produced no gradle project under target/dx"
+            exit 1
+          fi
+          echo "gradle_root=$gradle_root" >> "$GITHUB_ENV"
+          mkdir -p "$gradle_root/app/src/main/jniLibs/arm64-v8a"
+          cp cloudflared-artifact/libcloudflared.so "$gradle_root/app/src/main/jniLibs/arm64-v8a/libcloudflared.so"
+          if [ ! -f "$gradle_root/app/src/main/jniLibs/arm64-v8a/libmain.so" ]; then
+            main_so="$(find target/aarch64-linux-android -name 'libnana_host_app.so' -type f | head -1)"
+            if [ -n "$main_so" ]; then
+              cp "$main_so" "$gradle_root/app/src/main/jniLibs/arm64-v8a/libmain.so"
+            fi
+          fi
+          (cd "$gradle_root" && ./gradlew assembleRelease --console=plain) > gradle-build.log 2>&1
+          code=$?
+          tail -80 gradle-build.log
+          if [ "$code" -ne 0 ]; then
+            python3 -c "import sys; data=open('gradle-build.log').read()[-6000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=gradle host assemble failed::' + data)"
+            exit "$code"
+          fi
+      - name: Verify host APK
         if: steps.hostapp.outputs.present == 'true'
         shell: bash
         run: |
           export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
-          export CC_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
-          export CXX_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
-          export AR_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
-          (cd apps/nana-host-app && dx build --platform android --release --verbose)
-          gradle_root="$(dirname "$(find target/dx -name gradlew -type f | head -1)")"
-          if [ -z "$gradle_root" ] || [ ! -f "$gradle_root/gradlew" ]; then
-            echo "dx build produced no gradle project" >&2
-            exit 1
-          fi
-          mkdir -p "$gradle_root/app/src/main/jniLibs/arm64-v8a"
-          cp cloudflared-artifact/libcloudflared.so "$gradle_root/app/src/main/jniLibs/arm64-v8a/libcloudflared.so"
-          (cd "$gradle_root" && ./gradlew assembleRelease --console=plain)
           apk_path="$(find "$gradle_root/app/build/outputs/apk/release" -name '*.apk' -type f | head -1)"
           if [ -z "$apk_path" ]; then
-            echo "gradle produced no apk" >&2
+            echo "::error title=host apk missing::gradle produced no apk"
             exit 1
           fi
           mkdir -p dist
           cp "$apk_path" dist/nana-host-unsigned.apk
-          unzip -l dist/nana-host-unsigned.apk | grep -q "lib/arm64-v8a/libcloudflared.so" || { echo "libcloudflared.so missing from host apk" >&2; exit 1; }
+          unzip -l dist/nana-host-unsigned.apk | grep -q "lib/arm64-v8a/libcloudflared.so" || { echo "::error title=libcloudflared missing::libcloudflared.so missing from host apk"; exit 1; }
+          unzip -l dist/nana-host-unsigned.apk | grep -q "lib/arm64-v8a/libmain.so" || { echo "::error title=libmain missing::libmain.so missing from host apk"; exit 1; }
           NANA_REQUIRED_PERMISSIONS="INTERNET POST_NOTIFICATIONS WAKE_LOCK FOREGROUND_SERVICE FOREGROUND_SERVICE_DATA_SYNC REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" scripts/android-static-check.sh dist/nana-host-unsigned.apk com.nanaimut.host
       - uses: actions/upload-artifact@v4
         if: steps.hostapp.outputs.present == 'true'

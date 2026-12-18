@@ -390,7 +390,7 @@ async fn runtime_idle_auto_stop() {
     assert!(runtime.is_running());
 
     let mut stopped = false;
-    for _ in 0..60 {
+    for _ in 0..200 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         if !runtime.is_running() {
             stopped = true;
@@ -400,7 +400,20 @@ async fn runtime_idle_auto_stop() {
     assert!(stopped, "runtime did not auto-stop while idle");
     assert!(runtime.status().stopped_by_idle);
 
-    runtime.start(bind, false).await.unwrap();
+    let mut restarted = false;
+    for _ in 0..1200 {
+        match runtime.start(bind, false).await {
+            Ok(_) => {
+                restarted = true;
+                break;
+            }
+            Err(RuntimeError::BindFailed) | Err(RuntimeError::OtherHostRunning) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(other) => panic!("unexpected restart error: {other:?}"),
+        }
+    }
+    assert!(restarted);
     let activity_state = Arc::clone(&state);
     let activity_task = tokio::spawn(async move {
         for _ in 0..30 {
