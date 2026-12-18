@@ -87,7 +87,13 @@ progress. FCM is never used for playback state.
 ## Gradle wiring
 
 `build.gradle.kts` declares the Firebase BOM, `firebase-messaging`,
-`firebase-installations`, WorkManager, and core-ktx. Firebase is
+`firebase-installations`, WorkManager, and core-ktx. Media3 1.11.1
+requires compileSdk 36 and Kotlin metadata 2.2, while dx 0.7.12 pins
+AGP 8.7.0 and Kotlin 2.0.20 in the generated root project. The Android
+CI workflow therefore sets `android.suppressUnsupportedCompileSdk=36`
+and installs a Gradle init script that forces
+`kotlin-gradle-plugin` and `kotlin-stdlib` to 2.2.10; replicate both
+when bundling outside CI. Firebase is
 initialized manually by `NanaFirebase` from
 `src/main/assets/google-services.json` (project `nana-imut-37a2b`,
 package `com.nanaimut.bgt`), so no `com.google.gms.google-services`
