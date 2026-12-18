@@ -233,11 +233,12 @@ jobs:
           fi
           echo "gradle_root=$gradle_root" >> "$GITHUB_ENV"
           mkdir -p "$gradle_root/app/src/main/jniLibs/arm64-v8a"
-          if [ ! -f cloudflared-artifact/libcloudflared.so ]; then
+          cloudflared_so="$(find cloudflared-artifact -name 'libcloudflared.so' -type f | head -1)"
+          if [ -z "$cloudflared_so" ]; then
             python3 -c "import os; print('::error title=cloudflared artifact missing::' + str([os.path.join(r, f) for r, _, fs in os.walk('cloudflared-artifact') for f in fs]))"
             exit 1
           fi
-          cp cloudflared-artifact/libcloudflared.so "$gradle_root/app/src/main/jniLibs/arm64-v8a/libcloudflared.so"
+          cp "$cloudflared_so" "$gradle_root/app/src/main/jniLibs/arm64-v8a/libcloudflared.so"
           rm -rf "$gradle_root/app/build/outputs/apk"
           if [ ! -f "$gradle_root/app/src/main/jniLibs/arm64-v8a/libmain.so" ]; then
             main_so="$(find target/aarch64-linux-android -name 'libnana_host_app.so' -type f | head -1)"
