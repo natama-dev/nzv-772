@@ -1,3 +1,11 @@
 -keep class com.nanaimut.bgt.** { *; }
 -keep class androidx.media3.** { *; }
 -dontwarn androidx.media3.**
+-dontwarn com.google.firebase.**
+-dontwarn com.google.android.gms.**
+-dontwarn androidx.work.**
+-dontwarn androidx.lifecycle.**
+-dontwarn com.google.common.**
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**
