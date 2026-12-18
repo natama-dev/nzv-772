@@ -69,4 +69,37 @@ M1 adds pairing, accounts, sessions bound to account and device, the client PIN 
 - Each device holds an MLS identity (OpenMLS 0.9.2, RustCrypto provider, `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`) and uploads key packages to the host. Fetching the partner key package consumes it (single use).
 - The host relays Welcome, commit, and application messages as opaque ciphertext blobs in per-account queues. It stores bytes only and cannot read them; the test suite scans the host database file for plaintext markers to prove this.
 - `MlsParty::exporter_secret` derives the per-room media key material (label `nana-imut media key v1`) that later milestones use for encrypted media chunks. Both members derive identical secrets at the same epoch.
-- MLS state currently lives in the provider's in-memory storage. Persisting group state across app restarts (a durable storage provider) is required before the phone UI ships and is tracked for the sync milestone.
+- MLS state currently lives in the provider's in-memory storage. Persisting group state across app restarts (a durable storage provider) is required before the phone UI ships and is tracked for the sync milestone. (Superseded by M2: durable rusqlite storage.)
+
+## Milestone M2 scope
+
+M2 is the sync engine: everything the two phones need to watch together in sync, chat, and react, with all content inside OpenMLS application payloads. Media itself is not streamed yet (M3 local files, M4 YouTube); queue items are abstract descriptors (`Local { file_id }`, `Youtube { video_id }`).
+
+### Sync protocol (nana-core)
+
+- Every feature rides one versioned, postcard-serialized envelope inside MLS application messages: `SyncEnvelope { version, sender_account_id, seq, lamport, body }`. Bodies: session invite/join/end, playback state, queue add/remove/move, skip request/approve/decline, reaction, presence heartbeat, chat text, chat voice note, profile update, resume point.
+- Ordering: `seq` is monotonic per sender and receivers drop duplicates and stale envelopes. Playback state additionally uses last-writer-wins on `(lamport, sender)`, so concurrent controls from both phones converge deterministically. Chat display order is `(lamport, sender, client_msg_id)` on both phones.
+- The host clock is the time authority. `PlaybackState` carries `host_ts_ms`; each client estimates its offset to the host with minimum-RTT sampling of `GET /time` and computes the shared position from the snapshot.
+
+### Playback sync
+
+- Drift correction thresholds: under 300 ms ignored; 300 ms to 1.5 s corrected by a smooth rate factor clamped to 0.95x-1.05x of the shared rate; over 1.5 s hard seek to the shared position. A buffering phone is never corrected while buffering and catches up to the shared position when it recovers; the partner is never paused.
+- Both partners control playback. Skip to the next item requires both partners: one requests (30-second expiry), the other approves or declines. The first terminal decision wins; double approvals and approvals after expiry are ignored. The approver advances and broadcasts the new playback state; the requester advances on receipt.
+- Sessions: one partner starts, the partner receives an invite and joins. A per-session key is derived from the MLS exporter secret with the session id as context and discarded when the session ends. If both partners start a session at the same time, the lexicographically smaller session id wins and the other side yields to an invite. Either partner can end the session. The inviter rebroadcasts the current playback state when the partner joins.
+- Resume points are client-side state: each phone persists the position per item, saves it on pause and session end, and exchanges `ResumePoint` messages at session start with last-writer-wins on `(lamport, sender)`. The host stores no resume data.
+- The queue is replicated state on both phones: adds carry a deterministic order key, removals are tombstones (a remove that arrives before its add still wins), and moves are last-writer-wins per item. Either partner can remove the other's items.
+
+### Chat, voice notes, blobs
+
+- Chat text travels as MLS payloads and is kept in each phone's local database. Messages composed while the host is unreachable wait in a persisted client outbox and flush in compose order on reconnect.
+- Voice notes and oversized avatars use an encrypted blob relay. The client encrypts with ChaCha20-Poly1305 under a per-blob key derived from a blob root secret (an MLS exporter secret captured when the group is formed and persisted, so later MLS epochs cannot break old blobs) plus the blob id. The nonce travels inside the MLS message, never to the host. The host stores ciphertext only (8 MiB cap, at most 128 undelivered blobs per recipient), serves a blob only to the recipient account, and the recipient deletes it after a successful download and local persist.
+- The MLS inbox is ack-based: fetching does not delete. The client decrypts into a persisted journal, applies envelopes in inbox order, persists engine state, then acks. A crash anywhere in that sequence redelivers safely without losing or double-applying messages. MLS forward secrecy means a redelivered ciphertext may no longer decrypt; the journal plus per-sender sequence dedupe make that case safe.
+
+### Presence and profiles
+
+- Presence is metadata the host inevitably observes: every authenticated request updates the account's `last_seen_ms`, and `GET /presence` reports whether the partner was seen inside the presence window (45 seconds by default). Clients also exchange `PresenceHeartbeat` MLS payloads every 15 seconds while the app is open, so the partner sees liveness end-to-end as well. "Online" means the partner app is open and polling.
+- Profile sync moved into MLS payloads (`ProfileUpdate` with inline avatar up to 256 KiB, blob relay above that). The M1 host profile endpoints remain working as a legacy bootstrap (the pairing-time display name and avatar), but the M2 client never writes profile content to the host; the test suite scans the host database to prove MLS profile updates leave no plaintext behind.
+
+### Durable client storage
+
+- `MlsParty` now runs on a rusqlite-backed OpenMLS `StorageProvider` (same key/value semantics as the reference in-memory provider, stored in a `mls_kv` table). Group state, signer, and key packages survive restarts; the engine snapshot (queue, chat, outbox, resume points, profiles, journal) persists in the same database file. The M1 in-memory constructor remains for tests.
