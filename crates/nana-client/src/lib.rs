@@ -4,6 +4,7 @@ pub mod mls;
 pub mod pin;
 pub mod storage;
 pub mod sync;
+pub mod youtube;
 
 use ed25519_dalek::{Signer, SigningKey};
 use nana_core::{
@@ -40,6 +41,44 @@ impl fmt::Display for ClientError {
 }
 
 impl std::error::Error for ClientError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum YoutubeError {
+    Quota,
+    Upstream,
+    NotConfigured,
+    NotFound,
+    Rejected,
+    Transport(String),
+    Protocol(String),
+}
+
+impl fmt::Display for YoutubeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            YoutubeError::Quota => write!(f, "youtube quota exhausted"),
+            YoutubeError::Upstream => write!(f, "youtube upstream failure"),
+            YoutubeError::NotConfigured => write!(f, "youtube api key not configured"),
+            YoutubeError::NotFound => write!(f, "youtube video not found"),
+            YoutubeError::Rejected => write!(f, "request rejected"),
+            YoutubeError::Transport(message) => write!(f, "transport error: {}", message),
+            YoutubeError::Protocol(message) => write!(f, "protocol error: {}", message),
+        }
+    }
+}
+
+impl std::error::Error for YoutubeError {}
+
+fn parse_youtube_typed_error(text: &str) -> Option<YoutubeError> {
+    let body: nana_core::youtube::YoutubeErrorBody = serde_json::from_str(text).ok()?;
+    match body.error.as_str() {
+        "quota" => Some(YoutubeError::Quota),
+        "upstream" => Some(YoutubeError::Upstream),
+        "not_configured" => Some(YoutubeError::NotConfigured),
+        "not_found" => Some(YoutubeError::NotFound),
+        _ => None,
+    }
+}
 
 pub struct DeviceKeypair {
     signing_key: SigningKey,
@@ -656,6 +695,70 @@ impl NanaClient {
             &session.token,
         )
         .await
+    }
+
+    pub async fn youtube_search(
+        &self,
+        session: &AccountSession,
+        query: &str,
+        page_token: Option<&str>,
+    ) -> Result<nana_core::youtube::YoutubeSearchResponse, YoutubeError> {
+        let request = nana_core::youtube::YoutubeSearchRequest {
+            query: query.to_string(),
+            page_token: page_token.map(|token| token.to_string()),
+        };
+        let body = serde_json::to_string(&request)
+            .map_err(|error| YoutubeError::Protocol(error.to_string()))?;
+        let (status, text) = self
+            .post_authed_raw("/youtube/search", Some(&session.token), &body)
+            .await
+            .map_err(|error| YoutubeError::Transport(error.to_string()))?;
+        if status != 200 {
+            return Err(YoutubeError::Rejected);
+        }
+        if let Some(error) = parse_youtube_typed_error(&text) {
+            return Err(error);
+        }
+        serde_json::from_str(&text).map_err(|error| YoutubeError::Protocol(error.to_string()))
+    }
+
+    pub async fn youtube_resolve(
+        &self,
+        session: &AccountSession,
+        url_or_id: &str,
+    ) -> Result<nana_core::youtube::YoutubeVideo, YoutubeError> {
+        let request = nana_core::youtube::YoutubeResolveRequest {
+            url_or_id: url_or_id.to_string(),
+        };
+        let body = serde_json::to_string(&request)
+            .map_err(|error| YoutubeError::Protocol(error.to_string()))?;
+        let (status, text) = self
+            .post_authed_raw("/youtube/resolve", Some(&session.token), &body)
+            .await
+            .map_err(|error| YoutubeError::Transport(error.to_string()))?;
+        if status != 200 {
+            return Err(YoutubeError::Rejected);
+        }
+        if let Some(error) = parse_youtube_typed_error(&text) {
+            return Err(error);
+        }
+        let response: nana_core::youtube::YoutubeResolveResponse = serde_json::from_str(&text)
+            .map_err(|error| YoutubeError::Protocol(error.to_string()))?;
+        Ok(response.video)
+    }
+
+    pub async fn youtube_status(
+        &self,
+        session: &AccountSession,
+    ) -> Result<nana_core::youtube::YoutubeStatusResponse, YoutubeError> {
+        let (status, text) = self
+            .get_authed_raw("/youtube/status", &session.token)
+            .await
+            .map_err(|error| YoutubeError::Transport(error.to_string()))?;
+        if status != 200 {
+            return Err(YoutubeError::Rejected);
+        }
+        serde_json::from_str(&text).map_err(|error| YoutubeError::Protocol(error.to_string()))
     }
 
     pub async fn get_bytes_authed(

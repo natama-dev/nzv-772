@@ -36,6 +36,16 @@ pub struct ChatMessage {
     pub lamport: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YoutubeCurrent {
+    pub item_id: String,
+    pub video_id: String,
+    pub duration_ms: Option<i64>,
+    pub embeddable: bool,
+    pub region_blocked: bool,
+    pub is_live: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileData {
     pub display_name: String,
@@ -52,6 +62,7 @@ pub enum EngineEvent {
     SkipRequested { request_id: String, from: i64 },
     SkipAdvanced,
     SkipDeclined,
+    ItemEnded { item_id: String },
     Reaction { emote: String, from: i64 },
     ChatText { from: i64, text: String },
     ChatVoice { from: i64, duration_ms: u32 },
@@ -125,6 +136,9 @@ struct EnginePersist {
     pending_downloads: Vec<PendingDownload>,
     partner_last_heartbeat_ms: Option<i64>,
     blob_root: Option<Vec<u8>>,
+    ended_seen: Vec<(String, u64)>,
+    install_item_id: Option<String>,
+    install_lamport: u64,
 }
 
 impl Default for EnginePersist {
@@ -151,6 +165,9 @@ impl Default for EnginePersist {
             pending_downloads: Vec::new(),
             partner_last_heartbeat_ms: None,
             blob_root: None,
+            ended_seen: Vec::new(),
+            install_item_id: None,
+            install_lamport: 0,
         }
     }
 }
@@ -735,6 +752,8 @@ impl SyncEngine {
                             rate_milli: *rate_milli,
                             host_ts_ms: *host_ts_ms,
                         });
+                        self.state.install_item_id = item_id.clone();
+                        self.state.install_lamport = envelope.lamport;
                         if let Some(item_id) = item_id {
                             self.store_resume(item_id, *position_ms, key);
                         }
@@ -794,6 +813,20 @@ impl SyncEngine {
                 let outcome = self.state.skip.decline(request_id, sender);
                 if outcome == SkipOutcome::Declined {
                     events.push(EngineEvent::SkipDeclined);
+                }
+            }
+            SyncBody::ItemEnded {
+                session_id,
+                item_id,
+                ended_seq,
+            } => {
+                if self.active_session_id().as_deref() == Some(session_id.as_str())
+                    && self.advance_from_ended(item_id, *ended_seq, host_now_ms)
+                {
+                    events.push(EngineEvent::ItemEnded {
+                        item_id: item_id.clone(),
+                    });
+                    events.push(EngineEvent::Playback);
                 }
             }
             SyncBody::Reaction { emote } => {
@@ -934,10 +967,70 @@ impl SyncEngine {
             rate_milli: rate,
             host_ts_ms: host_now_ms,
         });
+        self.state.install_item_id = next.clone();
+        self.state.install_lamport = self.state.lamport;
         if let Some(item_id) = &next {
             let version = (self.state.lamport, self.account_id);
             self.store_resume(item_id, position, version);
         }
+    }
+
+    fn advance_from_ended(&mut self, item_id: &str, ended_seq: u64, host_now_ms: i64) -> bool {
+        let mark = (item_id.to_string(), ended_seq);
+        if self.state.ended_seen.contains(&mark) {
+            return false;
+        }
+        self.state.ended_seen.push(mark);
+        if self.state.ended_seen.len() > 128 {
+            let excess = self.state.ended_seen.len() - 128;
+            self.state.ended_seen.drain(..excess);
+        }
+        let current = self
+            .state
+            .shared
+            .as_ref()
+            .and_then(|shared| shared.item_id.clone());
+        if current.as_deref() != Some(item_id) {
+            return false;
+        }
+        if ended_seq != self.state.install_lamport {
+            return false;
+        }
+        let version = (self.state.lamport + 1, self.account_id);
+        self.store_resume(item_id, 0, version);
+        self.advance_local(host_now_ms);
+        true
+    }
+
+    pub async fn report_item_ended(&mut self, local_now_ms: i64, item_id: &str) -> bool {
+        let session_id = match self.active_session_id() {
+            Some(session_id) => session_id,
+            None => return false,
+        };
+        let host_now = self.host_now(local_now_ms);
+        let ended_seq = self.state.install_lamport;
+        if !self.advance_from_ended(item_id, ended_seq, host_now) {
+            self.persist();
+            return false;
+        }
+        let ended = self.compose(SyncBody::ItemEnded {
+            session_id,
+            item_id: item_id.to_string(),
+            ended_seq,
+        });
+        self.enqueue_and_flush(OutboxEntry::Envelope(ended)).await;
+        let resume = self.compose(SyncBody::ResumePoint {
+            item_id: item_id.to_string(),
+            position_ms: 0,
+        });
+        self.enqueue_and_flush(OutboxEntry::Envelope(resume)).await;
+        self.broadcast_playback().await;
+        self.ensure_media_for_current().await;
+        true
+    }
+
+    pub fn install_lamport(&self) -> u64 {
+        self.state.install_lamport
     }
 
     async fn broadcast_playback(&mut self) {
@@ -958,6 +1051,8 @@ impl SyncEngine {
             host_ts_ms: shared.host_ts_ms,
         });
         self.state.last_playback_key = (self.state.lamport, self.account_id);
+        self.state.install_item_id = shared.item_id.clone();
+        self.state.install_lamport = self.state.lamport;
         self.enqueue_and_flush(OutboxEntry::Envelope(envelope)).await;
     }
 
@@ -1167,6 +1262,62 @@ impl SyncEngine {
         let envelope = self.compose(SyncBody::QueueAdd { item });
         self.enqueue_and_flush(OutboxEntry::Envelope(envelope)).await;
         item_id
+    }
+
+    pub async fn add_queue_youtube(
+        &mut self,
+        video: &nana_core::youtube::YoutubeVideo,
+    ) -> String {
+        self.add_queue_item(
+            ItemKind::Youtube {
+                video_id: video.video_id.clone(),
+                channel_title: video.channel_title.clone(),
+                thumbnail_url: video.thumbnail_url.clone(),
+                embeddable: video.embeddable,
+                region_blocked: video.region_blocked,
+                is_live: video.is_live,
+            },
+            &video.title,
+            video.duration_ms,
+        )
+        .await
+    }
+
+    pub fn current_youtube(&self) -> Option<YoutubeCurrent> {
+        let item_id = self.state.shared.as_ref()?.item_id.as_ref()?;
+        let item = self.state.queue.get(item_id)?;
+        match &item.kind {
+            ItemKind::Youtube {
+                video_id,
+                embeddable,
+                region_blocked,
+                is_live,
+                ..
+            } => Some(YoutubeCurrent {
+                item_id: item_id.clone(),
+                video_id: video_id.clone(),
+                duration_ms: item.duration_ms,
+                embeddable: *embeddable,
+                region_blocked: *region_blocked,
+                is_live: *is_live,
+            }),
+            ItemKind::Local { .. } => None,
+        }
+    }
+
+    pub async fn youtube_search(
+        &self,
+        query: &str,
+        page_token: Option<&str>,
+    ) -> Result<nana_core::youtube::YoutubeSearchResponse, crate::YoutubeError> {
+        self.client.youtube_search(&self.session, query, page_token).await
+    }
+
+    pub async fn youtube_resolve(
+        &self,
+        url_or_id: &str,
+    ) -> Result<nana_core::youtube::YoutubeVideo, crate::YoutubeError> {
+        self.client.youtube_resolve(&self.session, url_or_id).await
     }
 
     pub async fn remove_queue_item(&mut self, item_id: &str) {
