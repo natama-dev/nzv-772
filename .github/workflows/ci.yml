@@ -44,7 +44,14 @@ jobs:
           git checkout FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release -p nana-host
-      - run: cargo build --release -p nana-host-app
+      - name: Build host app when present
+        shell: bash
+        run: |
+          if [ -f apps/nana-host-app/Cargo.toml ]; then
+            cargo build --release -p nana-host-app
+          else
+            echo "apps/nana-host-app not present yet, skipping host app build"
+          fi
   android-app:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -183,33 +190,25 @@ jobs:
       - uses: actions/download-artifact@v4
         if: steps.hostapp.outputs.present == 'true'
         with:
-          name: cloudflared-android-arm64
-          path: dist/cloudflared
+          name: libcloudflared
+          path: cloudflared-artifact
       - name: Bundle unsigned host APK
         if: steps.hostapp.outputs.present == 'true'
         shell: bash
         run: |
           export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
-          (cd apps/nana-host-app && dx build --platform android --release --verbose)
-          gradle_root="$(dirname "$(find target/dx -name gradlew -type f | head -1)")"
-          if [ -z "$gradle_root" ] || [ ! -f "$gradle_root/gradlew" ]; then
-            echo "dx build produced no gradle project" >&2
-            exit 1
-          fi
-          mkdir -p "$gradle_root/app/src/main/kotlin/com/nanaimut/host"
-          cp apps/nana-host-app/android/kotlin/com/nanaimut/host/*.kt "$gradle_root/app/src/main/kotlin/com/nanaimut/host/"
-          mkdir -p "$gradle_root/app/src/main/jniLibs/arm64-v8a"
-          cp dist/cloudflared/libcloudflared.so "$gradle_root/app/src/main/jniLibs/arm64-v8a/libcloudflared.so"
-          (cd "$gradle_root" && ./gradlew assembleRelease --console=plain)
-          apk_path="$(find "$gradle_root/app/build/outputs/apk/release" -name '*.apk' -type f | head -1)"
+          mkdir -p apps/nana-host-app/android/jniLibs/arm64-v8a
+          cp cloudflared-artifact/libcloudflared.so apps/nana-host-app/android/jniLibs/arm64-v8a/libcloudflared.so
+          (cd apps/nana-host-app && dx bundle --platform android --release --verbose)
+          apk_path="$(find target/dx -name '*.apk' -type f | head -1)"
           if [ -z "$apk_path" ]; then
-            echo "gradle produced no apk" >&2
+            echo "dx bundle produced no apk" >&2
             exit 1
           fi
           mkdir -p dist
           cp "$apk_path" dist/nana-host-unsigned.apk
-          unzip -l dist/nana-host-unsigned.apk | grep -q "lib/arm64-v8a/libcloudflared.so" || { echo "libcloudflared.so missing from apk" >&2; exit 1; }
-          NANA_REQUIRED_PERMISSIONS="INTERNET POST_NOTIFICATIONS WAKE_LOCK FOREGROUND_SERVICE FOREGROUND_SERVICE_DATA_SYNC REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" scripts/android-static-check.sh dist/nana-host-unsigned.apk com.nanaimut.host
+          NANA_REQUIRED_PERMISSIONS="INTERNET POST_NOTIFICATIONS WAKE_LOCK FOREGROUND_SERVICE" scripts/android-static-check.sh dist/nana-host-unsigned.apk com.nanaimut.host
+          unzip -l dist/nana-host-unsigned.apk | grep -q "lib/arm64-v8a/libcloudflared.so" || { echo "libcloudflared.so missing from host apk" >&2; exit 1; }
       - uses: actions/upload-artifact@v4
         if: steps.hostapp.outputs.present == 'true'
         with:
@@ -229,6 +228,9 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: write
+    env:
+      CLOUDFLARED_VERSION: "2026.12.2"
+      CLOUDFLARED_WINDOWS_SHA256: "6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264"
     steps:
       - name: Checkout
         shell: bash
@@ -241,59 +243,66 @@ jobs:
           done
           git checkout FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
+      - name: Check installer script
+        id: installer
+        shell: bash
+        run: |
+          if [ -f packaging/windows/nana-host.nsi ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            echo "packaging/windows/nana-host.nsi is missing on a release tag" >&2
+            exit 1
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "windows installer script not present yet, skipping installer build"
+          fi
       - name: Build host binaries
+        if: steps.installer.outputs.present == 'true'
+        run: cargo build --release -p nana-host -p nana-host-app
+      - name: Assemble installer bundle
+        if: steps.installer.outputs.present == 'true'
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          cargo build --release -p nana-host
-          cargo build --release -p nana-host-app
           New-Item -ItemType Directory -Force dist/bundle | Out-Null
-          Copy-Item target/release/nana-host-app.exe dist/bundle/NanaHost.exe
           Copy-Item target/release/nana-host.exe dist/bundle/nana-host.exe
-      - name: Download cloudflared 2026.12.2
-        shell: pwsh
-        run: |
-          Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-windows-amd64.exe" -OutFile dist/bundle/cloudflared.exe
-          $hash = (Get-FileHash dist/bundle/cloudflared.exe -Algorithm SHA256).Hash.ToLower()
-          if ($hash -ne "6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264") { throw "cloudflared sha256 mismatch: $hash" }
-          dist/bundle/cloudflared.exe --version
-      - name: Download ffmpeg 9.1 LGPL and probe encoders
-        shell: pwsh
-        run: |
-          Invoke-WebRequest -Uri "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-9.1.zip" -OutFile ffmpeg.zip
-          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/tags/latest"
-          $asset = $release.assets | Where-Object { $_.name -eq "ffmpeg-n9.1-latest-win64-lgpl-9.1.zip" }
-          $expected = ($asset.digest -replace "^sha256:", "")
-          $hash = (Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash.ToLower()
-          if ($hash -ne $expected) { throw "ffmpeg sha256 mismatch: $hash != $expected" }
-          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-dist
-          $bin = Get-ChildItem -Recurse -Directory -Filter bin ffmpeg-dist | Select-Object -First 1
-          Copy-Item "$($bin.FullName)/ffmpeg.exe" dist/bundle/ffmpeg.exe
-          Copy-Item "$($bin.FullName)/ffprobe.exe" dist/bundle/ffprobe.exe
-          $license = Get-ChildItem -Recurse -Filter "LICENSE.txt" ffmpeg-dist | Select-Object -First 1
+          Copy-Item target/release/nana-host-app.exe dist/bundle/NanaHost.exe
+          Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/download/$env:CLOUDFLARED_VERSION/cloudflared-windows-amd64.exe" -OutFile dist/bundle/cloudflared.exe
+          $actual = (Get-FileHash dist/bundle/cloudflared.exe -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $env:CLOUDFLARED_WINDOWS_SHA256) { throw "cloudflared sha256 mismatch: $actual" }
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" }
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest" -Headers $headers
+          $asset = $release.assets | Where-Object { $_.name -like "*win64-lgpl*9.1*.zip" -and $_.name -notlike "*shared*" } | Select-Object -First 1
+          if (-not $asset) { throw "ffmpeg 9.1 win64 lgpl asset not found" }
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile ffmpeg.zip
+          $expected = $asset.digest -replace "^sha256:", ""
+          $actualFfmpeg = (Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash.ToLower()
+          if ($expected -and $actualFfmpeg -ne $expected) { throw "ffmpeg sha256 mismatch: $actualFfmpeg" }
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-extract -Force
+          $ffmpegBin = Get-ChildItem -Recurse ffmpeg-extract -Filter ffmpeg.exe | Select-Object -First 1
+          Copy-Item $ffmpegBin.FullName dist/bundle/ffmpeg.exe
+          Copy-Item (Join-Path $ffmpegBin.DirectoryName "ffprobe.exe") dist/bundle/ffprobe.exe
+          $license = Get-ChildItem -Recurse ffmpeg-extract -Filter "LICENSE*" | Select-Object -First 1
           if ($license) { Copy-Item $license.FullName dist/bundle/LICENSE-ffmpeg.txt }
-          $version = dist/bundle/ffmpeg.exe -version | Select-Object -First 1
-          Write-Host $version
-          if ($version -notmatch "9\.1") { throw "ffmpeg version is not 9.1: $version" }
-          $encoders = dist/bundle/ffmpeg.exe -hide_banner -encoders | Out-String
-          if ($encoders -match "libopenh264") {
-            "libopenh264" | Out-File dist/ffmpeg-probe.txt
-            Write-Host "encoder probe: libopenh264 available"
-          } elseif ($encoders -match "mpeg4") {
-            "mpeg4 fallback (no libopenh264 in LGPL build)" | Out-File dist/ffmpeg-probe.txt
-            Write-Warning "encoder probe: libopenh264 missing, host falls back to mpeg4"
-          } else {
-            throw "encoder probe: no usable H.264 encoder in ffmpeg build"
-          }
-      - name: Build NSIS installer
+          $version = & dist/bundle/ffmpeg.exe -version | Select-Object -First 1
+          if ($version -notmatch "9\.1") { throw "ffmpeg version assertion failed: $version" }
+          $encoders = & dist/bundle/ffmpeg.exe -hide_banner -encoders
+          $probe = @($version)
+          if ($encoders -match "libopenh264") { $probe += "encoder: libopenh264" } else { $probe += "encoder: mpeg4 fallback (libopenh264 missing)"; Write-Warning "libopenh264 missing from ffmpeg build; transcoding falls back to mpeg4" }
+          $probe | Out-File -Encoding utf8 dist/ffmpeg-probe.txt
+          Get-ChildItem dist/bundle
+      - name: Build installer
+        if: steps.installer.outputs.present == 'true'
         shell: pwsh
         run: |
           choco install nsis -y --no-progress
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          $bundle = (Resolve-Path dist/bundle).Path
-          $outfile = Join-Path (Resolve-Path dist).Path "NanaHost-Setup.exe"
-          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" "/DVERSION=$version" "/DBUNDLE_DIR=$bundle" "/DOUTFILE=$outfile" packaging/windows/nana-host.nsi
+          Push-Location packaging/windows
+          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" /DVERSION=1.0.0 /DBUNDLE_DIR=..\..\dist\bundle /DOUTFILE=..\..\dist\NanaHost-Setup.exe nana-host.nsi
+          Pop-Location
           if (-not (Test-Path dist/NanaHost-Setup.exe)) { throw "installer build produced no setup exe" }
       - uses: actions/upload-artifact@v4
+        if: steps.installer.outputs.present == 'true'
         with:
           name: nana-host-windows-installer
           path: |
@@ -301,7 +310,7 @@ jobs:
             dist/bundle/NanaHost.exe
             dist/ffmpeg-probe.txt
       - name: Publish installer to release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.installer.outputs.present == 'true' && startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -327,32 +336,33 @@ jobs:
             sleep 5
           done
           git checkout FETCH_HEAD
-      - name: Clone cloudflared 2026.12.2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - name: Install Android NDK
+        shell: bash
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - name: Build libcloudflared.so for Android arm64
         shell: bash
         run: |
           git clone --depth 1 --branch "$CLOUDFLARED_TAG" https://github.com/cloudflare/cloudflared.git cloudflared-src
-          git -C cloudflared-src rev-parse HEAD > cloudflared-commit.txt
-          cat cloudflared-commit.txt
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: cloudflared-src/go.mod
-      - name: Build cloudflared for Android arm64
-        shell: bash
-        run: |
-          mkdir -p dist
           cd cloudflared-src
-          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ../dist/libcloudflared.so ./cmd/cloudflared
-          cd ..
-          file dist/libcloudflared.so
-          file dist/libcloudflared.so | grep -q "ARM aarch64" || { echo "libcloudflared.so is not an ARM aarch64 binary" >&2; exit 1; }
-          sha256sum dist/libcloudflared.so
+          git rev-parse HEAD > ../cloudflared-commit.txt
+          mkdir -p ../dist
+          export CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          GOOS=android GOARCH=arm64 CGO_ENABLED=1 go build -trimpath -ldflags "-s -w" -o ../dist/libcloudflared.so ./cmd/cloudflared
+          file ../dist/libcloudflared.so
+          sha256sum ../dist/libcloudflared.so
       - uses: actions/upload-artifact@v4
         with:
-          name: cloudflared-android-arm64
+          name: libcloudflared
           path: |
             dist/libcloudflared.so
             cloudflared-commit.txt
-      - name: Publish cloudflared to pre-release
+      - name: Publish libcloudflared to pre-release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:

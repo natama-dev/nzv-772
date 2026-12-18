@@ -291,8 +291,9 @@ job loudly; on manual dispatch it is skipped with a notice.
   `packaging/windows/nana-host.nsi`, and the cloudflared 2026.12.2
   pin were locked by Workstream B (see the Workstream B section
   below).
-- The Dioxus CLI is installed unpinned (`cargo install dioxus-cli
-  --locked`); Workstream A locks the final CLI version with the app.
+- The Dioxus CLI is pinned to 0.7.12 in CI (matching Workstream A's
+  Android workflow); the app libraries pin Dioxus 0.7.10, the newest
+  published 0.7 crate.
 - Real FCM delivery (Doze behavior, FID targeting against the live
   project, notification rendering) and real-device APK behavior remain
   unproven until the service account is imported on a real host and
