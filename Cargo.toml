@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/nana-core", "crates/nana-host", "crates/nana-client"]
+members = ["crates/nana-core", "crates/nana-host", "crates/nana-client", "apps/nana-app"]
 
 [workspace.package]
 edition = "2021"
 license = "MIT"
-version = "0.1.0"
+version = "1.0.0"
 
 [workspace.dependencies]
 axum = "0.8.9"
