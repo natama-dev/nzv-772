@@ -4,7 +4,7 @@ use argon2::{
 };
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{DefaultBodyLimit, Path, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -12,14 +12,17 @@ use axum::{
 };
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use nana_core::{
-    challenge_message, constant_time_eq, from_hex, normalize_username, to_hex,
-    valid_display_name, valid_pairing_code, valid_password, HandshakeRequest, HandshakeResponse,
-    KeyPackageResponse, KeyPackageUploadRequest, LoginRequest, LoginResponse, MlsInboxResponse,
-    MlsMessageEntry, MlsSendRequest, PairRequest, PairResponse, PartnerInfoResponse,
-    PasswordResetCompleteRequest, PinResetCompleteRequest, ProfileEntry, ProfileResponse,
-    ProfileUpdateRequest, ResetCodeResponse, StatusResponse, VerifyRequest, VerifyResponse,
-    GENERIC_ERROR_BODY, MAX_ACCOUNTS, MAX_AVATAR_BYTES, MAX_DEVICES, MAX_MLS_PAYLOAD_BYTES,
-    NONCE_LEN, PROTOCOL_VERSION, PUBLIC_KEY_LEN, SESSION_TOKEN_LEN, SIGNATURE_LEN,
+    challenge_message, constant_time_eq, from_hex, normalize_username,
+    sync::{valid_blob_id, MAX_BLOBS_PER_RECIPIENT, MAX_BLOB_BYTES},
+    to_hex, valid_display_name, valid_pairing_code, valid_password, BlobUploadResponse,
+    HandshakeRequest, HandshakeResponse, KeyPackageResponse, KeyPackageUploadRequest,
+    LoginRequest, LoginResponse, MlsAckRequest, MlsInboxResponse, MlsMessageEntry,
+    MlsSendRequest, PairRequest, PairResponse, PartnerInfoResponse,
+    PasswordResetCompleteRequest, PinResetCompleteRequest, PresenceResponse, ProfileEntry,
+    ProfileResponse, ProfileUpdateRequest, ResetCodeResponse, StatusResponse, TimeResponse,
+    VerifyRequest, VerifyResponse, GENERIC_ERROR_BODY, MAX_ACCOUNTS, MAX_AVATAR_BYTES,
+    MAX_DEVICES, MAX_MLS_PAYLOAD_BYTES, NONCE_LEN, PROTOCOL_VERSION, PUBLIC_KEY_LEN,
+    SESSION_TOKEN_LEN, SIGNATURE_LEN,
 };
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
@@ -41,6 +44,7 @@ pub struct HostConfig {
     pub pairing_max_attempts: u32,
     pub reset_code_ttl_secs: u64,
     pub reset_max_attempts: u32,
+    pub presence_window_secs: u64,
 }
 
 impl Default for HostConfig {
@@ -55,6 +59,7 @@ impl Default for HostConfig {
             pairing_max_attempts: 5,
             reset_code_ttl_secs: 600,
             reset_max_attempts: 5,
+            presence_window_secs: 45,
         }
     }
 }
@@ -215,6 +220,13 @@ impl HostState {
                     kind TEXT NOT NULL,
                     payload BLOB NOT NULL,
                     created_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS blobs (
+                    id TEXT PRIMARY KEY,
+                    uploader_account_id INTEGER NOT NULL REFERENCES accounts(id),
+                    recipient_account_id INTEGER NOT NULL REFERENCES accounts(id),
+                    data BLOB NOT NULL,
+                    created_at INTEGER NOT NULL
                 );",
             )
             .map_err(db_error)?;
@@ -227,6 +239,16 @@ impl HostState {
                     "INSERT OR IGNORE INTO devices (public_key, account_id, paired_at, revoked_at)
                      SELECT public_key, NULL, added_at, NULL FROM paired_devices;
                      DROP TABLE paired_devices;",
+                )
+                .map_err(db_error)?;
+        }
+        let has_last_seen = connection
+            .prepare("SELECT last_seen_ms FROM accounts LIMIT 0")
+            .is_ok();
+        if !has_last_seen {
+            connection
+                .execute_batch(
+                    "ALTER TABLE accounts ADD COLUMN last_seen_ms INTEGER NOT NULL DEFAULT 0;",
                 )
                 .map_err(db_error)?;
         }
@@ -704,6 +726,25 @@ impl HostState {
         }
     }
 
+    fn touch_last_seen(&self, account_id: i64) {
+        let db = self.lock_db();
+        let _ = db.execute(
+            "UPDATE accounts SET last_seen_ms = ?1 WHERE id = ?2",
+            params![now_ms(), account_id],
+        );
+    }
+
+    fn partner_last_seen_ms(&self, account_id: i64) -> Option<i64> {
+        let partner_id = self.partner_account(account_id)?;
+        let db = self.lock_db();
+        db.query_row(
+            "SELECT last_seen_ms FROM accounts WHERE id = ?1",
+            params![partner_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .ok()
+    }
+
     fn profile_entry(&self, account_id: i64) -> Option<ProfileEntry> {
         let db = self.lock_db();
         db.query_row(
@@ -740,6 +781,15 @@ pub fn build_router(state: Arc<HostState>) -> Router {
         .route("/mls/key-package/partner", get(fetch_partner_key_package))
         .route("/mls/send", post(mls_send))
         .route("/mls/inbox", get(mls_inbox))
+        .route("/mls/ack", post(mls_ack))
+        .route("/time", get(time))
+        .route("/presence", get(presence))
+        .route(
+            "/blob/{id}",
+            post(blob_upload)
+                .get(blob_download)
+                .layer(DefaultBodyLimit::max(MAX_BLOB_BYTES + 65_536)),
+        )
         .fallback(generic_fallback)
         .method_not_allowed_fallback(generic_fallback)
         .with_state(state)
@@ -1221,7 +1271,7 @@ async fn mls_inbox(State(state): State<Arc<HostState>>, headers: HeaderMap) -> R
     let db = state.lock_db();
     let mut statement = match db.prepare(
         "SELECT id, sender_account_id, kind, payload FROM mls_messages
-         WHERE recipient_account_id = ?1 ORDER BY id",
+         WHERE recipient_account_id = ?1 ORDER BY id LIMIT 200",
     ) {
         Ok(statement) => statement,
         Err(_) => return generic_error(),
@@ -1240,12 +1290,129 @@ async fn mls_inbox(State(state): State<Arc<HostState>>, headers: HeaderMap) -> R
             Err(_) => return generic_error(),
         }
     };
-    drop(statement);
-    let _ = db.execute(
-        "DELETE FROM mls_messages WHERE recipient_account_id = ?1",
-        params![account_id],
-    );
     Json(MlsInboxResponse { messages }).into_response()
+}
+
+async fn mls_ack(State(state): State<Arc<HostState>>, headers: HeaderMap, body: Bytes) -> Response {
+    let account_id = match account_session(&state, &headers) {
+        Some((account_id, _)) => account_id,
+        None => return generic_error(),
+    };
+    let request: MlsAckRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => return generic_error(),
+    };
+    if request.ids.len() > 1000 {
+        return generic_error();
+    }
+    let db = state.lock_db();
+    for id in &request.ids {
+        let _ = db.execute(
+            "DELETE FROM mls_messages WHERE id = ?1 AND recipient_account_id = ?2",
+            params![id, account_id],
+        );
+    }
+    Json(StatusResponse {
+        status: "ok".to_string(),
+    })
+    .into_response()
+}
+
+async fn time(State(state): State<Arc<HostState>>, headers: HeaderMap) -> Response {
+    if account_session(&state, &headers).is_none() {
+        return generic_error();
+    }
+    Json(TimeResponse {
+        host_unix_ms: now_ms(),
+    })
+    .into_response()
+}
+
+async fn presence(State(state): State<Arc<HostState>>, headers: HeaderMap) -> Response {
+    let account_id = match account_session(&state, &headers) {
+        Some((account_id, _)) => account_id,
+        None => return generic_error(),
+    };
+    let last_seen_ms = state.partner_last_seen_ms(account_id).unwrap_or(0);
+    let window_ms = state.config.presence_window_secs as i64 * 1000;
+    let partner_online = last_seen_ms > 0 && now_ms() - last_seen_ms <= window_ms;
+    Json(PresenceResponse {
+        partner_online,
+        partner_last_seen_ms: last_seen_ms,
+    })
+    .into_response()
+}
+
+async fn blob_upload(
+    State(state): State<Arc<HostState>>,
+    headers: HeaderMap,
+    Path(blob_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let account_id = match account_session(&state, &headers) {
+        Some((account_id, _)) => account_id,
+        None => return generic_error(),
+    };
+    if !valid_blob_id(&blob_id) || body.is_empty() || body.len() > MAX_BLOB_BYTES {
+        return generic_error();
+    }
+    let partner_id = match state.partner_account(account_id) {
+        Some(partner_id) => partner_id,
+        None => return generic_error(),
+    };
+    let db = state.lock_db();
+    let existing: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM blobs WHERE recipient_account_id = ?1",
+            params![partner_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(MAX_BLOBS_PER_RECIPIENT);
+    if existing >= MAX_BLOBS_PER_RECIPIENT {
+        return generic_error();
+    }
+    let stored = db
+        .execute(
+            "INSERT INTO blobs (id, uploader_account_id, recipient_account_id, data, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![blob_id, account_id, partner_id, body.to_vec(), now_seconds()],
+        )
+        .is_ok();
+    if !stored {
+        return generic_error();
+    }
+    Json(BlobUploadResponse { blob_id }).into_response()
+}
+
+async fn blob_download(
+    State(state): State<Arc<HostState>>,
+    headers: HeaderMap,
+    Path(blob_id): Path<String>,
+) -> Response {
+    let account_id = match account_session(&state, &headers) {
+        Some((account_id, _)) => account_id,
+        None => return generic_error(),
+    };
+    if !valid_blob_id(&blob_id) {
+        return generic_error();
+    }
+    let db = state.lock_db();
+    let data = db
+        .query_row(
+            "SELECT data FROM blobs WHERE id = ?1 AND recipient_account_id = ?2",
+            params![blob_id, account_id],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .ok();
+    match data {
+        Some(bytes) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            bytes,
+        )
+            .into_response(),
+        None => generic_error(),
+    }
 }
 
 async fn generic_fallback() -> Response {
@@ -1273,6 +1440,7 @@ fn account_session(state: &HostState, headers: &HeaderMap) -> Option<(i64, Vec<u
     if state.device_account(&session.public_key) != Some(account_id) {
         return None;
     }
+    state.touch_last_seen(account_id);
     Some((account_id, session.public_key))
 }
 
@@ -1361,5 +1529,12 @@ fn now_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
 }
