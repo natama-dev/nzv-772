@@ -1,3 +1,4 @@
+pub mod media;
 pub mod sync;
 
 use serde::{Deserialize, Serialize};
