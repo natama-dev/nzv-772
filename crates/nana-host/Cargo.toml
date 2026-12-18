@@ -1,0 +1,21 @@
+[package]
+name = "nana-host"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ed25519-dalek.workspace = true
+rusqlite.workspace = true
+getrandom.workspace = true
+sha2.workspace = true
+nana-core.workspace = true
+
+[dev-dependencies]
+nana-client = { path = "../nana-client" }
+tokio.workspace = true
+serde_json.workspace = true

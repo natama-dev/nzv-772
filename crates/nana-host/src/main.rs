@@ -1,0 +1,85 @@
+use nana_core::from_hex;
+use nana_host::{build_router, HostConfig, HostState};
+use std::{env, net::SocketAddr, process::ExitCode, sync::Arc};
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args: Vec<String> = env::args().collect();
+    if args.get(1).map(String::as_str) == Some("pair") {
+        return pair_device(args.get(2));
+    }
+    serve().await
+}
+
+fn pair_device(encoded_key: Option<&String>) -> ExitCode {
+    let encoded_key = match encoded_key {
+        Some(value) => value,
+        None => {
+            eprintln!("usage: nana-host pair <device-public-key-hex>");
+            return ExitCode::FAILURE;
+        }
+    };
+    let public_key = match from_hex(encoded_key) {
+        Some(bytes) => bytes,
+        None => {
+            eprintln!("invalid device public key");
+            return ExitCode::FAILURE;
+        }
+    };
+    let state = match open_state() {
+        Ok(state) => state,
+        Err(message) => {
+            eprintln!("{}", message);
+            return ExitCode::FAILURE;
+        }
+    };
+    match state.add_paired_device(&public_key) {
+        Ok(()) => {
+            println!("paired device added");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{}", error);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn serve() -> ExitCode {
+    let state = match open_state() {
+        Ok(state) => Arc::new(state),
+        Err(message) => {
+            eprintln!("{}", message);
+            return ExitCode::FAILURE;
+        }
+    };
+    let bind = env::var("NANA_BIND").unwrap_or_else(|_| "127.0.0.1:8788".to_string());
+    let addr: SocketAddr = match bind.parse() {
+        Ok(addr) => addr,
+        Err(_) => {
+            eprintln!("invalid NANA_BIND value");
+            return ExitCode::FAILURE;
+        }
+    };
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("bind failed: {}", error);
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("nana-host listening on {}", addr);
+    let app = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
+    match axum::serve(listener, app).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("server failed: {}", error);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn open_state() -> Result<HostState, String> {
+    let db_path = env::var("NANA_DB").unwrap_or_else(|_| "nana-host.db".to_string());
+    HostState::open(&db_path, HostConfig::default()).map_err(|error| error.to_string())
+}
