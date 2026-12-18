@@ -92,8 +92,28 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "platforms;android-36" "build-tools;35.0.0" "ndk;27.2.12479018"
-          mkdir -p "$HOME/.gradle"
+          mkdir -p "$HOME/.gradle/init.d"
           echo "android.suppressUnsupportedCompileSdk=36" >> "$HOME/.gradle/gradle.properties"
+          cat > "$HOME/.gradle/init.d/nana-kotlin.gradle" <<'EOF'
+          gradle.projectsLoaded {
+              gradle.rootProject {
+                  buildscript {
+                      configurations.classpath {
+                          resolutionStrategy {
+                              force 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.2.10'
+                          }
+                      }
+                  }
+              }
+          }
+          allprojects {
+              configurations.all {
+                  resolutionStrategy {
+                      force 'org.jetbrains.kotlin:kotlin-stdlib:2.2.10'
+                  }
+              }
+          }
+          EOF
           echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
