@@ -67,7 +67,19 @@ jobs:
           code=$?
           tail -80 "$GITHUB_WORKSPACE/dx-bundle.log"
           if [ "$code" -ne 0 ]; then
-            python3 -c "import sys; data=open(sys.argv[1]).read()[-6000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=dx bundle app failed::' + data)" "$GITHUB_WORKSPACE/dx-bundle.log"
+            python3 - <<'PYEOF'
+          import os, re
+          data = open(os.path.join(os.environ['GITHUB_WORKSPACE'], 'dx-bundle.log'), errors='replace').read()
+          data = re.sub(r'\x1b\[[0-9;]*m', '', data)
+          idx = data.rfind('What went wrong')
+          if idx < 0:
+              idx = data.rfind('FAILURE')
+          excerpt = data[idx:idx + 5500] if idx >= 0 else data[-5500:]
+          excerpt = excerpt.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          print('::error title=dx bundle app failed::' + excerpt)
+          tail = data[-2500:].replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          print('::error title=dx bundle log tail::' + tail)
+          PYEOF
             exit "$code"
           fi
       - name: Locate APK
