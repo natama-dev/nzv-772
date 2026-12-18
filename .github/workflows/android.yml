@@ -54,6 +54,14 @@ jobs:
           curl -sSL https://dioxus.dev/install.sh | bash -s -- --version 0.7.12 || cargo install dioxus-cli --version 0.7.12 --locked
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           dx --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('apps/nana-app/android/build.gradle.kts') }}
+          restore-keys: |
+            gradle-
       - name: Bundle APK
         shell: bash
         working-directory: apps/nana-app
@@ -63,8 +71,19 @@ jobs:
           export AR_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
           set +e
-          dx bundle --platform android --release --verbose > "$GITHUB_WORKSPACE/dx-bundle.log" 2>&1
-          code=$?
+          code=1
+          for attempt in 1 2 3; do
+            dx bundle --platform android --release --verbose > "$GITHUB_WORKSPACE/dx-bundle.log" 2>&1
+            code=$?
+            if [ "$code" -eq 0 ]; then
+              break
+            fi
+            if ! grep -q "429" "$GITHUB_WORKSPACE/dx-bundle.log"; then
+              break
+            fi
+            echo "Maven rate limit hit on attempt $attempt; retrying after pause"
+            sleep 90
+          done
           tail -80 "$GITHUB_WORKSPACE/dx-bundle.log"
           if [ "$code" -ne 0 ]; then
             python3 - <<'PYEOF'
