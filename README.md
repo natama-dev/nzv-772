@@ -438,3 +438,19 @@ and the Android host APK (`com.nanaimut.host`). Both embed the
   Android foreground-service survival under Doze, SAF move semantics
   per file provider, and cloudflared execution from the native
   library directory on the spare Android device.
+
+### M5 completion (v1.0.0)
+
+- Nobar APK `com.nanaimut.bgt` and host APK `com.nanaimut.host`
+  (version 1.0.0, versionCode 1) build in CI and are signed locally
+  with the release keystore; signed finals and SHA256 sums are kept
+  outside the repo with the keystore backup.
+- The Windows installer `NanaHost-Setup.exe` is built by the
+  `windows-installer` CI job and published on the v1.0.0 release.
+- Host update serving expects `nana.apk` and `nana-host.apk` in the
+  host update directory (`NANA_UPDATE_DIR`, default
+  `<data_dir>/updates`).
+- Unproven until the two-device gate: WebView transparency over the
+  Media3 surface, YouTube IFrame behavior, PiP and background
+  playback on real phones, FCM delivery to a real device, tunnel
+  Healthy state, and Windows lid-closed serving on the real laptop.
