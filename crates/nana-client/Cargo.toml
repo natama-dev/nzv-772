@@ -1,0 +1,13 @@
+[package]
+name = "nana-client"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+nana-core.workspace = true
