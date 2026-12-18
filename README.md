@@ -29,7 +29,7 @@ cargo run -p nana-host -- pairing-window
 cargo run -p nana-host -- reset-password <username>
 ```
 
-`pairing-window` prints a fresh 6-digit pairing code (valid 5 minutes). `reset-password` prints a one-time password reset code for the named account.
+`pairing-window` prints a fresh 6-digit pairing code (valid 5 minutes). `reset-password` prints a one-time password reset code for the named account. `fcm-key set` reads a Google service account JSON from stdin and stores it for push notifications; `fcm-key status` and `fcm-key clear` report and remove it (see the M5 section).
 
 The `pair <device-public-key-hex>` command from M0 remains only as a development/test seed that allowlists a device key without an account. Real devices never use it: they register through a pairing window, which creates their account. A seeded device can pass the gate but cannot log in, pair, or use account endpoints.
 
@@ -160,3 +160,141 @@ M4 adds YouTube: host-side search and link resolution through the YouTube Data A
 - The host region defaults to `ID` and is configurable; the real region outcome also depends on the phone's network at playback time, which only a device test can prove.
 - Real search quality, IFrame behavior inside the Android WebView (autoplay policies, rate snapping, error codes in practice), and live-stream edge behavior remain unproven until the real API key and devices are used at the M5 device gate.
 - A user seek issued while the player is buffering is absorbed by the catch-up seek on recovery rather than broadcast; M5 can refine this once real player event timing is observable.
+
+## Milestone M5 scope (Workstream C: FCM, signing, CI releases)
+
+M5 Workstream C adds push wake-up through Firebase Cloud Messaging, the
+release signing pipeline, and the release CI jobs. The phone app
+(Workstream A) and the host UI/installer (Workstream B) build on the
+contracts below.
+
+### Host FCM sender
+
+- The host sends FCM HTTP v1 messages for project `nana-imut-37a2b`.
+  Every message is data-only: `message.fid` targets one phone and
+  `message.data` is exactly `{"type": "mls" | "presence", "v": "1"}`
+  with Android priority `HIGH`. No notification title, body, chat text,
+  or invite content ever travels through FCM; the phone wakes, syncs
+  its MLS inbox, decrypts locally, and builds the local notification
+  from decrypted state. Chat versus watch-invite is decided on the
+  phone after decryption, because the host cannot read MLS payloads.
+- Triggers: an MLS message queued for an offline partner sends type
+  `mls`; a partner presence transition from offline to online sends
+  type `presence` to the other partner when that partner is offline.
+  Online recipients are skipped because they are already polling.
+  Pushes to the same account and type are coalesced with a 5-second
+  minimum interval, since one wake syncs the whole inbox.
+- Authentication uses a Google service account. The host signs an
+  RS256 JWT (`iss` client email, `scope`
+  `https://www.googleapis.com/auth/firebase.messaging`, `aud` token
+  URL, `kid` private key id, one-hour expiry), exchanges it at the
+  OAuth2 token endpoint, caches the access token until shortly before
+  expiry, and refreshes it once after a 401 from FCM. Error logs carry
+  reason codes only (`token`, `transient`, `permanent`,
+  `unauthorized`, `unregistered`); FIDs, tokens, and key material are
+  never logged.
+- Service account storage mirrors the YouTube key pattern. The JSON is
+  validated on import (service-account type, project id match,
+  parseable RSA PKCS#8 key, plausible client email and token URI,
+  64 KiB cap) and stored as `fcm-service-account.json` next to the
+  host database with owner-only `0600` permissions on Unix. It is
+  never stored in the database and never returned by any endpoint.
+  Host-local commands: `nana-host fcm-key set` reads the JSON from
+  stdin, `nana-host fcm-key status` prints only `configured` or
+  `not configured`, and `nana-host fcm-key clear` removes it. The
+  graphical host UI (Workstream B) calls the same library functions
+  (`set_fcm_service_account`, `clear_fcm_service_account`,
+  `fcm_configured`) from its settings screen.
+- FID registration is bound to the M1 account session (account plus
+  device): `POST /fcm/register {fid}` stores one FID per device,
+  `DELETE /fcm/register` removes the caller's device registration
+  (the app push toggle), and `GET /fcm/status` reports
+  `{configured: bool}`. Device replacement deletes the account's FID
+  registrations. When FCM answers `UNREGISTERED` (404), the host
+  deletes that FID registration; transient failures keep it. All FCM
+  endpoint failures return the identical generic 403.
+- Upstream URLs are configurable (`NANA_FCM_BASE_URL`,
+  `NANA_FCM_TOKEN_URL`, `NANA_FCM_PROJECT_ID`) so tests run against a
+  local mock FCM and token server. No real FCM calls happen in tests
+  or CI. The mock suite (`crates/nana-host/tests/m5.rs`) covers JWT
+  claims and signature, data-only payload shape, FID targeting,
+  UNREGISTERED cleanup, token caching and refresh, offline gating,
+  debounce, both triggers end to end, registration auth, and the
+  `0600` storage round-trip.
+
+### Android FCM bridge
+
+`apps/nana-app/android/` holds the Kotlin bridge for Workstream A:
+`NanaMessagingService` receives data messages and enqueues an
+expedited WorkManager sync; `NanaSyncWorker` runs the headless Rust
+inbox sync (`NanaNative.nativeSyncInbox`, the one bridge addition A
+implements in `src/bridge.rs`); `NanaFcm` fetches the Firebase
+installation id and delivers it through `nativeFcmToken` for
+registration with `NanaClient::fcm_register`; `NanaNotifications`
+builds local chat, invite, and presence notifications from decrypted
+content. The push toggle unregisters the FID on the host and deletes
+the installation id. The now-playing notification stays a local
+MediaSession notification and never uses FCM. Full wiring notes,
+Gradle dependencies, and the manifest fragment live in
+`apps/nana-app/android/README.md`. `apps/nana-app/google-services.json`
+(project `nana-imut-37a2b`, package `com.nanaimut.bgt`) is the only
+Google file in the repository.
+
+### Signing and releases
+
+- One release keystore holds two aliases, `nana-app` and `nana-host`.
+  The keystore, its passwords, and its encrypted backup live outside
+  the repository under the local build directory with `0600`
+  permissions; `.gitignore` blocks keystores, password files, age
+  backups, and `fcm-service-account.json` from ever being committed.
+- CI builds unsigned APKs on release tags and publishes them to a
+  GitHub pre-release. Signing happens locally with
+  `scripts/sign-apk.sh` (zipalign, apksigner sign, apksigner verify),
+  followed by `scripts/android-static-check.sh`, which asserts the
+  package name, `versionName 1.0.0`, `versionCode 1`, the required
+  permissions (INTERNET, POST_NOTIFICATIONS, WAKE_LOCK,
+  FOREGROUND_SERVICE, RECORD_AUDIO), and the google-services package
+  and project match. Final artifacts are `nana-imut-v1.0.0.apk` and
+  `nana-host-v1.0.0.apk` with SHA-256 sums.
+- Version 1.0.0 (`versionCode 1`) applies to both APKs and the host;
+  the workspace package version is 1.0.0 and app crates inherit it.
+
+### CI release jobs
+
+The `test` and `windows-host` jobs run on every push and pull request
+as before. Release jobs run only on `v*` tags and manual dispatch, to
+conserve Actions minutes:
+
+- `android-app` bundles `apps/nana-app` with Dioxus, runs the static
+  check, uploads the unsigned APK artifact, and publishes it to the
+  tag pre-release.
+- `android-host` builds `apps/nana-host-app` (package
+  `com.nanaimut.host`, locked by Workstream B): Dioxus generates the
+  Android project, the Kotlin host glue and `libcloudflared.so` are
+  copied in, Gradle assembles the unsigned APK, and the static check
+  plus a `libcloudflared.so` presence check run before publishing.
+- `windows-installer` builds the host binaries, downloads and
+  verifies the pinned cloudflared and ffmpeg bundles, builds the NSIS
+  installer `packaging/windows/nana-host.nsi` into
+  `NanaHost-Setup.exe`, and publishes it with `NanaHost.exe`.
+- `cloudflared-android` cross-compiles cloudflared 2026.12.2 for
+  Android arm64 (`GOOS=android GOARCH=arm64`, `libcloudflared.so`)
+  and publishes it for the host app bundle.
+
+On a release tag, a missing app crate or installer script fails its
+job loudly; on manual dispatch it is skipped with a notice.
+
+### M5 Workstream C provisional choices and unproven areas
+
+- The host APK package name `com.nanaimut.host`, the host app crate
+  path `apps/nana-host-app`, the NSIS installer at
+  `packaging/windows/nana-host.nsi`, and the cloudflared 2026.12.2
+  pin were locked by Workstream B (see the Workstream B section
+  below).
+- The Dioxus CLI is installed unpinned (`cargo install dioxus-cli
+  --locked`); Workstream A locks the final CLI version with the app.
+- Real FCM delivery (Doze behavior, FID targeting against the live
+  project, notification rendering) and real-device APK behavior remain
+  unproven until the service account is imported on a real host and
+  the signed APKs run on the two phones.
+

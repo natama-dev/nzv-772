@@ -2,7 +2,11 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -40,3 +44,320 @@ jobs:
           git checkout FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release -p nana-host
+      - run: cargo build --release -p nana-host-app
+  android-app:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin https://github.com/${{ github.repository }}.git
+          for attempt in 1 2 3; do
+            git fetch --depth=1 origin ${{ github.sha }} && break
+            sleep 5
+          done
+          git checkout FETCH_HEAD
+      - name: Check app crate
+        id: app
+        shell: bash
+        run: |
+          if [ -f apps/nana-app/Cargo.toml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            echo "apps/nana-app is missing on a release tag" >&2
+            exit 1
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "apps/nana-app not present yet, skipping android bundle"
+          fi
+      - uses: actions/setup-java@v4
+        if: steps.app.outputs.present == 'true'
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Android SDK packages
+        if: steps.app.outputs.present == 'true'
+        shell: bash
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.app.outputs.present == 'true'
+        with:
+          targets: aarch64-linux-android
+      - name: Install dioxus-cli 0.7.12
+        if: steps.app.outputs.present == 'true'
+        shell: bash
+        run: |
+          curl -sSL https://dioxus.dev/install.sh | bash -s -- --version 0.7.12 || cargo install dioxus-cli --version 0.7.12 --locked
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          dx --version
+      - name: Bundle unsigned APK
+        if: steps.app.outputs.present == 'true'
+        shell: bash
+        run: |
+          export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
+          (cd apps/nana-app && dx bundle --platform android --release --verbose)
+          apk_path="$(find target/dx -name '*.apk' -type f | head -1)"
+          if [ -z "$apk_path" ]; then
+            echo "dx bundle produced no apk" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$apk_path" dist/nana-imut-unsigned.apk
+          scripts/android-static-check.sh dist/nana-imut-unsigned.apk com.nanaimut.bgt apps/nana-app/google-services.json
+      - uses: actions/upload-artifact@v4
+        if: steps.app.outputs.present == 'true'
+        with:
+          name: nana-imut-unsigned-apk
+          path: dist/nana-imut-unsigned.apk
+      - name: Publish unsigned APK to pre-release
+        if: steps.app.outputs.present == 'true' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF#refs/tags/}"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$tag" --repo "$GITHUB_REPOSITORY" --prerelease --title "Nana Imut $tag" --notes "Unsigned APKs for local signing. Signed APKs replace these assets after verification."
+          gh release upload "$tag" dist/nana-imut-unsigned.apk --repo "$GITHUB_REPOSITORY" --clobber
+  android-host:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    needs: cloudflared-android
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin https://github.com/${{ github.repository }}.git
+          for attempt in 1 2 3; do
+            git fetch --depth=1 origin ${{ github.sha }} && break
+            sleep 5
+          done
+          git checkout FETCH_HEAD
+      - name: Check host app crate
+        id: hostapp
+        shell: bash
+        run: |
+          if [ -f apps/nana-host-app/Cargo.toml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            echo "apps/nana-host-app is missing on a release tag" >&2
+            exit 1
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "apps/nana-host-app not present yet, skipping android bundle"
+          fi
+      - uses: actions/setup-java@v4
+        if: steps.hostapp.outputs.present == 'true'
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Android SDK packages
+        if: steps.hostapp.outputs.present == 'true'
+        shell: bash
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.hostapp.outputs.present == 'true'
+        with:
+          targets: aarch64-linux-android
+      - name: Install dioxus-cli 0.7.12
+        if: steps.hostapp.outputs.present == 'true'
+        shell: bash
+        run: |
+          curl -sSL https://dioxus.dev/install.sh | bash -s -- --version 0.7.12 || cargo install dioxus-cli --version 0.7.12 --locked
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          dx --version
+      - uses: actions/download-artifact@v4
+        if: steps.hostapp.outputs.present == 'true'
+        with:
+          name: cloudflared-android-arm64
+          path: dist/cloudflared
+      - name: Bundle unsigned host APK
+        if: steps.hostapp.outputs.present == 'true'
+        shell: bash
+        run: |
+          export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
+          (cd apps/nana-host-app && dx build --platform android --release --verbose)
+          gradle_root="$(dirname "$(find target/dx -name gradlew -type f | head -1)")"
+          if [ -z "$gradle_root" ] || [ ! -f "$gradle_root/gradlew" ]; then
+            echo "dx build produced no gradle project" >&2
+            exit 1
+          fi
+          mkdir -p "$gradle_root/app/src/main/kotlin/com/nanaimut/host"
+          cp apps/nana-host-app/android/kotlin/com/nanaimut/host/*.kt "$gradle_root/app/src/main/kotlin/com/nanaimut/host/"
+          mkdir -p "$gradle_root/app/src/main/jniLibs/arm64-v8a"
+          cp dist/cloudflared/libcloudflared.so "$gradle_root/app/src/main/jniLibs/arm64-v8a/libcloudflared.so"
+          (cd "$gradle_root" && ./gradlew assembleRelease --console=plain)
+          apk_path="$(find "$gradle_root/app/build/outputs/apk/release" -name '*.apk' -type f | head -1)"
+          if [ -z "$apk_path" ]; then
+            echo "gradle produced no apk" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$apk_path" dist/nana-host-unsigned.apk
+          unzip -l dist/nana-host-unsigned.apk | grep -q "lib/arm64-v8a/libcloudflared.so" || { echo "libcloudflared.so missing from apk" >&2; exit 1; }
+          NANA_REQUIRED_PERMISSIONS="INTERNET POST_NOTIFICATIONS WAKE_LOCK FOREGROUND_SERVICE FOREGROUND_SERVICE_DATA_SYNC REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" scripts/android-static-check.sh dist/nana-host-unsigned.apk com.nanaimut.host
+      - uses: actions/upload-artifact@v4
+        if: steps.hostapp.outputs.present == 'true'
+        with:
+          name: nana-host-unsigned-apk
+          path: dist/nana-host-unsigned.apk
+      - name: Publish unsigned host APK to pre-release
+        if: steps.hostapp.outputs.present == 'true' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF#refs/tags/}"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$tag" --repo "$GITHUB_REPOSITORY" --prerelease --title "Nana Imut $tag" --notes "Unsigned APKs for local signing. Signed APKs replace these assets after verification."
+          gh release upload "$tag" dist/nana-host-unsigned.apk --repo "$GITHUB_REPOSITORY" --clobber
+  windows-installer:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin https://github.com/${{ github.repository }}.git
+          for attempt in 1 2 3; do
+            git fetch --depth=1 origin ${{ github.sha }} && break
+            sleep 5
+          done
+          git checkout FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build host binaries
+        shell: pwsh
+        run: |
+          cargo build --release -p nana-host
+          cargo build --release -p nana-host-app
+          New-Item -ItemType Directory -Force dist/bundle | Out-Null
+          Copy-Item target/release/nana-host-app.exe dist/bundle/NanaHost.exe
+          Copy-Item target/release/nana-host.exe dist/bundle/nana-host.exe
+      - name: Download cloudflared 2026.12.2
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-windows-amd64.exe" -OutFile dist/bundle/cloudflared.exe
+          $hash = (Get-FileHash dist/bundle/cloudflared.exe -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne "6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264") { throw "cloudflared sha256 mismatch: $hash" }
+          dist/bundle/cloudflared.exe --version
+      - name: Download ffmpeg 9.1 LGPL and probe encoders
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-9.1.zip" -OutFile ffmpeg.zip
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/tags/latest"
+          $asset = $release.assets | Where-Object { $_.name -eq "ffmpeg-n9.1-latest-win64-lgpl-9.1.zip" }
+          $expected = ($asset.digest -replace "^sha256:", "")
+          $hash = (Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $expected) { throw "ffmpeg sha256 mismatch: $hash != $expected" }
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-dist
+          $bin = Get-ChildItem -Recurse -Directory -Filter bin ffmpeg-dist | Select-Object -First 1
+          Copy-Item "$($bin.FullName)/ffmpeg.exe" dist/bundle/ffmpeg.exe
+          Copy-Item "$($bin.FullName)/ffprobe.exe" dist/bundle/ffprobe.exe
+          $license = Get-ChildItem -Recurse -Filter "LICENSE.txt" ffmpeg-dist | Select-Object -First 1
+          if ($license) { Copy-Item $license.FullName dist/bundle/LICENSE-ffmpeg.txt }
+          $version = dist/bundle/ffmpeg.exe -version | Select-Object -First 1
+          Write-Host $version
+          if ($version -notmatch "9\.1") { throw "ffmpeg version is not 9.1: $version" }
+          $encoders = dist/bundle/ffmpeg.exe -hide_banner -encoders | Out-String
+          if ($encoders -match "libopenh264") {
+            "libopenh264" | Out-File dist/ffmpeg-probe.txt
+            Write-Host "encoder probe: libopenh264 available"
+          } elseif ($encoders -match "mpeg4") {
+            "mpeg4 fallback (no libopenh264 in LGPL build)" | Out-File dist/ffmpeg-probe.txt
+            Write-Warning "encoder probe: libopenh264 missing, host falls back to mpeg4"
+          } else {
+            throw "encoder probe: no usable H.264 encoder in ffmpeg build"
+          }
+      - name: Build NSIS installer
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $bundle = (Resolve-Path dist/bundle).Path
+          $outfile = Join-Path (Resolve-Path dist).Path "NanaHost-Setup.exe"
+          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" "/DVERSION=$version" "/DBUNDLE_DIR=$bundle" "/DOUTFILE=$outfile" packaging/windows/nana-host.nsi
+          if (-not (Test-Path dist/NanaHost-Setup.exe)) { throw "installer build produced no setup exe" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nana-host-windows-installer
+          path: |
+            dist/NanaHost-Setup.exe
+            dist/bundle/NanaHost.exe
+            dist/ffmpeg-probe.txt
+      - name: Publish installer to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF#refs/tags/}"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$tag" --repo "$GITHUB_REPOSITORY" --prerelease --title "Nana Imut $tag" --notes "Unsigned APKs for local signing. Signed APKs replace these assets after verification."
+          gh release upload "$tag" dist/NanaHost-Setup.exe dist/bundle/NanaHost.exe --repo "$GITHUB_REPOSITORY" --clobber
+  cloudflared-android:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      CLOUDFLARED_TAG: "2026.12.2"
+    steps:
+      - name: Checkout
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin https://github.com/${{ github.repository }}.git
+          for attempt in 1 2 3; do
+            git fetch --depth=1 origin ${{ github.sha }} && break
+            sleep 5
+          done
+          git checkout FETCH_HEAD
+      - name: Clone cloudflared 2026.12.2
+        shell: bash
+        run: |
+          git clone --depth 1 --branch "$CLOUDFLARED_TAG" https://github.com/cloudflare/cloudflared.git cloudflared-src
+          git -C cloudflared-src rev-parse HEAD > cloudflared-commit.txt
+          cat cloudflared-commit.txt
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cloudflared-src/go.mod
+      - name: Build cloudflared for Android arm64
+        shell: bash
+        run: |
+          mkdir -p dist
+          cd cloudflared-src
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ../dist/libcloudflared.so ./cmd/cloudflared
+          cd ..
+          file dist/libcloudflared.so
+          file dist/libcloudflared.so | grep -q "ARM aarch64" || { echo "libcloudflared.so is not an ARM aarch64 binary" >&2; exit 1; }
+          sha256sum dist/libcloudflared.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloudflared-android-arm64
+          path: |
+            dist/libcloudflared.so
+            cloudflared-commit.txt
+      - name: Publish cloudflared to pre-release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF#refs/tags/}"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$tag" --repo "$GITHUB_REPOSITORY" --prerelease --title "Nana Imut $tag" --notes "Unsigned APKs for local signing. Signed APKs replace these assets after verification."
+          gh release upload "$tag" dist/libcloudflared.so --repo "$GITHUB_REPOSITORY" --clobber

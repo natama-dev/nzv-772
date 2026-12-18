@@ -3,3 +3,9 @@
 *.db-journal
 *.db-shm
 *.db-wal
+*.keystore
+*.jks
+*-password.txt
+fcm-service-account.json
+*.age
+/dist
