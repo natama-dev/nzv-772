@@ -1,0 +1,12 @@
+[application]
+name = "nana-app"
+
+[bundle]
+identifier = "com.nanaimut.bgt"
+publisher = "Nana Imut"
+icon = ["assets/icon.png"]
+
+[android]
+min_sdk = 26
+target_sdk = 35
+compile_sdk = 35

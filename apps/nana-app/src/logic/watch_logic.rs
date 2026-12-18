@@ -288,8 +288,14 @@ mod tests {
     fn slow_or_cross_side_taps_stay_single() {
         let mut tracker = TapTracker::new();
         assert_eq!(tracker.register_tap(TapSide::Right, 0), TapOutcome::Single);
-        assert_eq!(tracker.register_tap(TapSide::Right, 1_000), TapOutcome::Single);
-        assert_eq!(tracker.register_tap(TapSide::Left, 1_100), TapOutcome::Single);
+        assert_eq!(
+            tracker.register_tap(TapSide::Right, 1_000),
+            TapOutcome::Single
+        );
+        assert_eq!(
+            tracker.register_tap(TapSide::Left, 1_100),
+            TapOutcome::Single
+        );
     }
 
     #[test]

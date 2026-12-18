@@ -99,8 +99,13 @@ pub enum ServerChangeState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerChangeEffect {
-    VerifyPassword { password: String },
-    ApplyServer { server: String, requires_repair: bool },
+    VerifyPassword {
+        password: String,
+    },
+    ApplyServer {
+        server: String,
+        requires_repair: bool,
+    },
     Rejected(ServerChangeError),
 }
 
@@ -172,7 +177,9 @@ impl ServerChangeFlow {
             self.state = ServerChangeState::AwaitingRepairConfirm { pending };
             None
         } else {
-            Some(ServerChangeEffect::Rejected(ServerChangeError::WrongPassword))
+            Some(ServerChangeEffect::Rejected(
+                ServerChangeError::WrongPassword,
+            ))
         }
     }
 
@@ -255,7 +262,10 @@ mod tests {
             normalize_server("192.168.1.20:8080"),
             Some("192.168.1.20:8080".to_string())
         );
-        assert_eq!(normalize_server("localhost:3000"), Some("localhost:3000".to_string()));
+        assert_eq!(
+            normalize_server("localhost:3000"),
+            Some("localhost:3000".to_string())
+        );
     }
 
     #[test]
@@ -276,7 +286,10 @@ mod tests {
             server_base_url(DEFAULT_SERVER),
             "https://6gs819xgsurr3.ouralink.cloud"
         );
-        assert_eq!(server_base_url("192.168.1.20:8080"), "http://192.168.1.20:8080");
+        assert_eq!(
+            server_base_url("192.168.1.20:8080"),
+            "http://192.168.1.20:8080"
+        );
         assert_eq!(server_base_url("localhost:3000"), "http://localhost:3000");
         assert_eq!(server_base_url("example.com"), "https://example.com");
     }
@@ -286,7 +299,9 @@ mod tests {
         let mut flow = ServerChangeFlow::new(DEFAULT_SERVER);
         assert_eq!(
             flow.begin("https://6gs819xgsurr3.ouralink.cloud/"),
-            Some(ServerChangeEffect::Rejected(ServerChangeError::SameAsCurrent))
+            Some(ServerChangeEffect::Rejected(
+                ServerChangeError::SameAsCurrent
+            ))
         );
         assert_eq!(flow.state(), &ServerChangeState::Idle);
     }
@@ -296,7 +311,9 @@ mod tests {
         let mut flow = ServerChangeFlow::new(DEFAULT_SERVER);
         assert_eq!(
             flow.begin("not a host"),
-            Some(ServerChangeEffect::Rejected(ServerChangeError::InvalidAddress))
+            Some(ServerChangeEffect::Rejected(
+                ServerChangeError::InvalidAddress
+            ))
         );
         assert_eq!(flow.state(), &ServerChangeState::Idle);
     }
@@ -324,7 +341,9 @@ mod tests {
         );
         assert_eq!(
             flow.password_result(false),
-            Some(ServerChangeEffect::Rejected(ServerChangeError::WrongPassword))
+            Some(ServerChangeEffect::Rejected(
+                ServerChangeError::WrongPassword
+            ))
         );
         assert_eq!(
             flow.state(),

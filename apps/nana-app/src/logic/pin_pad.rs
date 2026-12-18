@@ -288,7 +288,10 @@ mod tests {
         assert_eq!(type_digits(&mut pad, "7"), None);
         assert_eq!(pad.dots(), 4);
         pad.clear();
-        assert_eq!(type_digits(&mut pad, "516260"), Some(PinPadEffect::OpenHiddenMenu));
+        assert_eq!(
+            type_digits(&mut pad, "516260"),
+            Some(PinPadEffect::OpenHiddenMenu)
+        );
         assert_eq!(pad.dots(), 1);
     }
 
@@ -297,7 +300,10 @@ mod tests {
         let mut pad = PinPad::new_unlock();
         pad.set_locked_until(1000 + PIN_LOCKOUT_SECS, 1000);
         assert!(pad.is_locked(1000));
-        assert_eq!(type_digits(&mut pad, "51626"), Some(PinPadEffect::OpenHiddenMenu));
+        assert_eq!(
+            type_digits(&mut pad, "51626"),
+            Some(PinPadEffect::OpenHiddenMenu)
+        );
     }
 
     #[test]
@@ -331,14 +337,20 @@ mod tests {
         assert!(!pad.is_locked(4600));
         assert_eq!(pad.message(), PinPadMessage::None);
         type_digits(&mut pad, "1234");
-        assert_eq!(pad.submit(4600), Some(PinPadEffect::Verify("1234".to_string())));
+        assert_eq!(
+            pad.submit(4600),
+            Some(PinPadEffect::Verify("1234".to_string()))
+        );
     }
 
     #[test]
     fn wrong_pin_shakes_and_reports_attempts() {
         let mut pad = PinPad::new_unlock();
         type_digits(&mut pad, "9999");
-        assert_eq!(pad.submit(100), Some(PinPadEffect::Verify("9999".to_string())));
+        assert_eq!(
+            pad.submit(100),
+            Some(PinPadEffect::Verify("9999".to_string()))
+        );
         let before = pad.shake_counter();
         assert_eq!(
             pad.apply_verify_result(
@@ -384,8 +396,14 @@ mod tests {
     fn correct_pin_unlocks() {
         let mut pad = PinPad::new_unlock();
         type_digits(&mut pad, "2468");
-        assert_eq!(pad.submit(100), Some(PinPadEffect::Verify("2468".to_string())));
-        assert_eq!(pad.apply_verify_result(PinResult::Ok, 100), Some(PinPadEffect::Unlocked));
+        assert_eq!(
+            pad.submit(100),
+            Some(PinPadEffect::Verify("2468".to_string()))
+        );
+        assert_eq!(
+            pad.apply_verify_result(PinResult::Ok, 100),
+            Some(PinPadEffect::Unlocked)
+        );
         assert_eq!(pad.message(), PinPadMessage::None);
     }
 
