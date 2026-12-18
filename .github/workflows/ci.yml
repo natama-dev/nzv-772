@@ -214,7 +214,7 @@ jobs:
           export AR_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
           set +e
-          (cd apps/nana-host-app && dx build --platform android --release --verbose) > dx-build.log 2>&1
+          (cd apps/nana-host-app && dx build --platform android --release --target aarch64-linux-android --verbose) > dx-build.log 2>&1
           code=$?
           tail -60 dx-build.log
           if [ "$code" -ne 0 ]; then
