@@ -1,0 +1,11 @@
+[application]
+name = "Nana Host"
+default_platform = "android"
+android_manifest = "android/AndroidManifest.xml"
+android_main_activity = "android/MainActivity.kt"
+
+[android]
+identifier = "com.nanaimut.host"
+min_sdk = 26
+target_sdk = 35
+compile_sdk = 35

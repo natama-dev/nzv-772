@@ -14,6 +14,8 @@ async fn main() -> ExitCode {
         Some("library-add") => library_add(args.get(2), args.get(3)),
         Some("youtube-key") => youtube_key(args.get(2)),
         Some("fcm-key") => fcm_key(args.get(2)),
+        Some("tunnel-token") => tunnel_token(args.get(2)),
+        Some("update-status") => update_status(),
         _ => serve().await,
     }
 }
@@ -250,6 +252,71 @@ fn fcm_key(action: Option<&String>) -> ExitCode {
             eprintln!("usage: nana-host fcm-key <set|status|clear>");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn tunnel_token(action: Option<&String>) -> ExitCode {
+    let state = match open_state() {
+        Ok(state) => state,
+        Err(message) => {
+            eprintln!("{}", message);
+            return ExitCode::FAILURE;
+        }
+    };
+    match action.map(String::as_str) {
+        Some("set") => {
+            let mut input = String::new();
+            use std::io::Read;
+            if std::io::stdin().read_to_string(&mut input).is_err() {
+                eprintln!("could not read token from stdin");
+                return ExitCode::FAILURE;
+            }
+            if state.set_tunnel_token(input.trim()) {
+                println!("tunnel token stored");
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("invalid tunnel token");
+                ExitCode::FAILURE
+            }
+        }
+        Some("status") => {
+            if state.tunnel_token_configured() {
+                println!("configured");
+            } else {
+                println!("not configured");
+            }
+            ExitCode::SUCCESS
+        }
+        Some("clear") => {
+            if state.clear_tunnel_token() {
+                println!("tunnel token removed");
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("tunnel token removal failed");
+                ExitCode::FAILURE
+            }
+        }
+        _ => {
+            eprintln!("usage: nana-host tunnel-token <set|status|clear>");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn update_status() -> ExitCode {
+    let state = match open_state() {
+        Ok(state) => state,
+        Err(message) => {
+            eprintln!("{}", message);
+            return ExitCode::FAILURE;
+        }
+    };
+    match serde_json::to_string(&state.update_manifest()) {
+        Ok(text) => {
+            println!("{}", text);
+            ExitCode::SUCCESS
+        }
+        Err(_) => ExitCode::FAILURE,
     }
 }
 

@@ -1,5 +1,8 @@
 pub mod fcm;
 pub mod library;
+pub mod runtime;
+pub mod strings;
+pub mod update;
 pub mod youtube;
 
 use argon2::{
@@ -50,7 +53,10 @@ use std::{
     fmt, fs,
     io::{Read, Seek, SeekFrom},
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        atomic::AtomicI64,
+        Arc, Mutex, MutexGuard,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -71,6 +77,9 @@ pub struct HostConfig {
     pub media_session_ttl_secs: u64,
     pub youtube: youtube::YoutubeConfig,
     pub fcm: fcm::FcmConfig,
+    pub update: update::UpdateConfig,
+    pub idle_timeout_secs: u64,
+    pub public_base_url: String,
 }
 
 impl Default for HostConfig {
@@ -91,6 +100,10 @@ impl Default for HostConfig {
             media_session_ttl_secs: MEDIA_SESSION_TTL_SECS,
             youtube: youtube::YoutubeConfig::default(),
             fcm: fcm::FcmConfig::default(),
+            update: update::UpdateConfig::default(),
+            idle_timeout_secs: runtime::DEFAULT_IDLE_TIMEOUT_SECS,
+            public_base_url: std::env::var("NANA_PUBLIC_BASE_URL")
+                .unwrap_or_else(|_| runtime::DEFAULT_PUBLIC_BASE_URL.to_string()),
         }
     }
 }
@@ -200,6 +213,12 @@ pub struct HostState {
     fcm_token: Mutex<Option<fcm::CachedToken>>,
     fcm_last_push: Mutex<HashMap<String, i64>>,
     fcm_http: reqwest::Client,
+    last_activity_ms: AtomicI64,
+    started_at_ms: i64,
+    data_dir: Option<PathBuf>,
+    tunnel_token: Mutex<Option<String>>,
+    tunnel_token_path: Option<PathBuf>,
+    update_hash_cache: Mutex<HashMap<String, (u64, i64, String)>>,
 }
 
 impl HostState {
@@ -214,13 +233,28 @@ impl HostState {
             .parent()
             .map(|parent| parent.join("fcm-service-account.json"))
             .or_else(|| Some(PathBuf::from("fcm-service-account.json")));
-        Self::from_connection(connection, config, key_path, fcm_path)
+        let data_dir = std::path::Path::new(path)
+            .parent()
+            .map(|parent| parent.to_path_buf())
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .or_else(|| Some(PathBuf::from(".")));
+        let tunnel_path = data_dir
+            .as_ref()
+            .map(|dir| dir.join(runtime::TUNNEL_TOKEN_FILE_NAME));
+        Self::from_connection(
+            connection,
+            config,
+            key_path,
+            fcm_path,
+            data_dir,
+            tunnel_path,
+        )
     }
 
     pub fn in_memory(config: HostConfig) -> Result<Self, HostError> {
         let connection = Connection::open_in_memory()
             .map_err(|error| HostError::Database(error.to_string()))?;
-        Self::from_connection(connection, config, None, None)
+        Self::from_connection(connection, config, None, None, None, None)
     }
 
     fn from_connection(
@@ -228,6 +262,8 @@ impl HostState {
         config: HostConfig,
         youtube_key_path: Option<PathBuf>,
         fcm_service_account_path: Option<PathBuf>,
+        data_dir: Option<PathBuf>,
+        tunnel_token_path: Option<PathBuf>,
     ) -> Result<Self, HostError> {
         let db_error = |error: rusqlite::Error| HostError::Database(error.to_string());
         connection
@@ -383,6 +419,8 @@ impl HostState {
         );
         let fcm_account =
             fcm::load_service_account(&config.fcm, fcm_service_account_path.as_deref());
+        let tunnel_token = runtime::load_tunnel_token(tunnel_token_path.as_deref());
+        let started_at_ms = now_ms();
         Ok(Self {
             db: Mutex::new(connection),
             config,
@@ -401,6 +439,12 @@ impl HostState {
             fcm_token: Mutex::new(None),
             fcm_last_push: Mutex::new(HashMap::new()),
             fcm_http: reqwest::Client::new(),
+            last_activity_ms: AtomicI64::new(started_at_ms),
+            started_at_ms,
+            data_dir,
+            tunnel_token: Mutex::new(tunnel_token),
+            tunnel_token_path,
+            update_hash_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1535,16 +1579,24 @@ pub fn build_router(state: Arc<HostState>) -> Router {
             post(fcm_register).delete(fcm_unregister),
         )
         .route("/fcm/status", get(fcm_status))
+        .route("/update/manifest", get(update::update_manifest_handler))
+        .route("/update/apk/{app}", get(update::update_apk_handler))
         .fallback(generic_fallback)
         .method_not_allowed_fallback(generic_fallback)
         .with_state(state)
 }
 
 async fn health() -> Response {
-    Json(StatusResponse {
-        status: "ok".to_string(),
-    })
-    .into_response()
+    (
+        [(
+            header::HeaderName::from_static(runtime::HEALTH_HEADER_NAME),
+            header::HeaderValue::from_static(runtime::HEALTH_HEADER_VALUE),
+        )],
+        Json(StatusResponse {
+            status: "ok".to_string(),
+        }),
+    )
+        .into_response()
 }
 
 async fn handshake(State(state): State<Arc<HostState>>, body: Bytes) -> Response {
@@ -1647,6 +1699,7 @@ async fn ping(State(state): State<Arc<HostState>>, headers: HeaderMap) -> Respon
     if session_from_headers(&state, &headers).is_none() {
         return generic_error();
     }
+    state.note_activity();
     Json(StatusResponse {
         status: "ok".to_string(),
     })
@@ -2517,6 +2570,7 @@ fn account_session(state: &Arc<HostState>, headers: &HeaderMap) -> Option<(i64, 
     if state.device_account(&session.public_key) != Some(account_id) {
         return None;
     }
+    state.note_activity();
     let was_offline = state.touch_last_seen(account_id);
     if was_offline {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {

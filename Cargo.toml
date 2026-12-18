@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/nana-core", "crates/nana-host", "crates/nana-client", "apps/nana-app"]
+members = ["crates/nana-core", "crates/nana-host", "crates/nana-client", "apps/nana-app", "apps/nana-host-app"]
 
 [workspace.package]
 edition = "2021"
@@ -16,7 +16,7 @@ postcard = { version = "1.2.0", features = ["alloc"] }
 ed25519-dalek = "3.0.0"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 getrandom = "0.3"
-sha2 = "0.10"
+sha2 = { version = "0.10", features = ["oid"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "query"] }
 nana-core = { path = "crates/nana-core" }
 argon2 = "0.6.0"

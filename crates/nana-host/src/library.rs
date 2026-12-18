@@ -66,7 +66,7 @@ fn default_video_dir() -> PathBuf {
     }
 }
 
-fn locate_tool(name: &str, env_key: &str) -> Option<PathBuf> {
+pub(crate) fn locate_tool(name: &str, env_key: &str) -> Option<PathBuf> {
     if let Ok(value) = env::var(env_key) {
         let candidate = PathBuf::from(value);
         if candidate.is_file() {

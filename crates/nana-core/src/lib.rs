@@ -1,6 +1,7 @@
 pub mod fcm;
 pub mod media;
 pub mod sync;
+pub mod update;
 pub mod youtube;
 
 use serde::{Deserialize, Serialize};
