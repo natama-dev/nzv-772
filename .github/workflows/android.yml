@@ -1,0 +1,85 @@
+name: Android
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/nana-app/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/android.yml"
+  pull_request:
+    paths:
+      - "apps/nana-app/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin https://github.com/${{ github.repository }}.git
+          for attempt in 1 2 3; do
+            git fetch --depth=1 origin ${{ github.sha }} && break
+            sleep 5
+          done
+          git checkout FETCH_HEAD
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install dioxus-cli 0.7.12
+        shell: bash
+        run: |
+          curl -sSL https://dioxus.dev/install.sh | bash -s -- --version 0.7.12 || cargo install dioxus-cli --version 0.7.12 --locked
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          dx --version
+      - name: Bundle APK
+        shell: bash
+        working-directory: apps/nana-app
+        run: |
+          export CC_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          export CXX_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
+          export AR_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          dx bundle --platform android --release --verbose
+      - name: Locate APK
+        id: apk
+        shell: bash
+        run: |
+          apk_path="$(find target/dx -name '*.apk' -type f | head -1)"
+          test -n "$apk_path"
+          echo "path=$apk_path" >> "$GITHUB_OUTPUT"
+          ls -lh "$apk_path"
+      - name: Static check
+        shell: bash
+        run: |
+          export AAPT="$ANDROID_HOME/build-tools/35.0.0/aapt"
+          if [ -f scripts/android-static-check.sh ]; then
+            bash scripts/android-static-check.sh "${{ steps.apk.outputs.path }}" com.nanaimut.bgt apps/nana-app/google-services.json
+          else
+            "$AAPT" dump badging "${{ steps.apk.outputs.path }}" | head -5
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nana-imut-unsigned-apk
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
