@@ -110,6 +110,10 @@ jobs:
         shell: bash
         run: |
           export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
+          export CC_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          export CXX_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
+          export AR_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
           (cd apps/nana-app && dx bundle --platform android --release --verbose)
           apk_path="$(find target/dx -name '*.apk' -type f | head -1)"
           if [ -z "$apk_path" ]; then
@@ -197,6 +201,10 @@ jobs:
         shell: bash
         run: |
           export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
+          export CC_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          export CXX_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
+          export AR_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
           (cd apps/nana-host-app && dx build --platform android --release --verbose)
           gradle_root="$(dirname "$(find target/dx -name gradlew -type f | head -1)")"
           if [ -z "$gradle_root" ] || [ ! -f "$gradle_root/gradlew" ]; then

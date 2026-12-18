@@ -3,20 +3,28 @@ use nana_core::{fcm::FCM_PROJECT_ID, GENERIC_ERROR_BODY};
 use nana_host::{
     build_router,
     fcm::{
-        base64_url_decode, build_service_account_jwt, parse_service_account, FcmConfig, FcmPushReport,
-        FcmSkip, FCM_SCOPE,
+        base64_url_decode, build_service_account_jwt, parse_service_account, FcmConfig,
+        FcmHttpRequest, FcmHttpResponse, FcmPushReport, FcmSkip, FcmTransport, FCM_SCOPE,
     },
     HostConfig, HostState,
 };
 use rsa::pkcs8::{EncodePrivateKey, LineEnding};
 use rsa::{Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
 use std::{
+    future::Future,
     net::SocketAddr,
+    pin::Pin,
     sync::{
         atomic::{AtomicU32, Ordering},
         Arc, Mutex,
     },
 };
+
+const TEST_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const TEST_FCM_BASE_URL: &str = "https://fcm.googleapis.com";
+const TEST_BIND_ADDR: &str = "127.0.0.1:8788";
+const TEST_HOST_BASE: &str = "http://127.0.0.1:8788";
+static TEST_PORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct TestRng;
 
@@ -56,10 +64,7 @@ fn test_keypair() -> (RsaPrivateKey, RsaPublicKey) {
 }
 
 fn service_account_json(private: &RsaPrivateKey, token_url: &str) -> String {
-    let pem = private
-        .to_pkcs8_pem(LineEnding::LF)
-        .unwrap()
-        .to_string();
+    let pem = private.to_pkcs8_pem(LineEnding::LF).unwrap().to_string();
     serde_json::json!({
         "type": "service_account",
         "project_id": FCM_PROJECT_ID,
@@ -128,120 +133,110 @@ impl MockFcm {
     }
 }
 
-async fn mock_token(
-    axum::extract::State(state): axum::extract::State<Arc<MockFcm>>,
-    body: axum::body::Bytes,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    state.token_calls.fetch_add(1, Ordering::SeqCst);
-    state
-        .token_bodies
-        .lock()
-        .unwrap()
-        .push(String::from_utf8_lossy(&body).to_string());
-    if *state.mode.lock().unwrap() == MockMode::TokenFail {
-        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response();
-    }
-    axum::Json(serde_json::json!({
-        "access_token": "mock-access-token-1",
-        "expires_in": 3600,
-        "token_type": "Bearer"
-    }))
-    .into_response()
-}
-
-async fn mock_send(
-    axum::extract::State(state): axum::extract::State<Arc<MockFcm>>,
-    headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    state.send_calls.fetch_add(1, Ordering::SeqCst);
-    let authorization = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
-    state.sends.lock().unwrap().push(CapturedSend {
-        authorization,
-        body: parsed,
-    });
-    let mode = *state.mode.lock().unwrap();
-    match mode {
-        MockMode::Normal => axum::Json(serde_json::json!({
-            "name": format!("projects/{}/messages/1", FCM_PROJECT_ID)
-        }))
-        .into_response(),
-        MockMode::Unregistered => (
-            axum::http::StatusCode::NOT_FOUND,
-            serde_json::json!({
-                "error": {
-                    "code": 404,
-                    "message": "Requested entity was not found.",
-                    "status": "NOT_FOUND",
-                    "details": [{
-                        "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
-                        "errorCode": "UNREGISTERED"
-                    }]
+impl FcmTransport for MockFcm {
+    fn post<'a>(
+        &'a self,
+        request: FcmHttpRequest,
+    ) -> Pin<Box<dyn Future<Output = Option<FcmHttpResponse>> + Send + 'a>> {
+        Box::pin(async move {
+            if request.url.ends_with("/token") {
+                self.token_calls.fetch_add(1, Ordering::SeqCst);
+                self.token_bodies.lock().unwrap().push(request.body);
+                if *self.mode.lock().unwrap() == MockMode::TokenFail {
+                    return Some(FcmHttpResponse {
+                        status: 500,
+                        body: "boom".to_string(),
+                    });
                 }
-            })
-            .to_string(),
-        )
-            .into_response(),
-        MockMode::Fail500 => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response(),
-        MockMode::UnauthorizedOnce => {
-            let mut served = state.unauthorized_served.lock().unwrap();
-            if *served {
-                axum::Json(serde_json::json!({
-                    "name": format!("projects/{}/messages/2", FCM_PROJECT_ID)
-                }))
-                .into_response()
-            } else {
-                *served = true;
-                (
-                    axum::http::StatusCode::UNAUTHORIZED,
-                    serde_json::json!({"error": {"code": 401, "status": "UNAUTHENTICATED"}})
-                        .to_string(),
-                )
-                    .into_response()
+                return Some(FcmHttpResponse {
+                    status: 200,
+                    body: serde_json::json!({
+                        "access_token": "mock-access-token-1",
+                        "expires_in": 3600,
+                        "token_type": "Bearer"
+                    })
+                    .to_string(),
+                });
             }
-        }
-        MockMode::TokenFail => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "token endpoint down",
-        )
-            .into_response(),
+            if !request.url.contains("/messages:send") {
+                return Some(FcmHttpResponse {
+                    status: 404,
+                    body: "{}".to_string(),
+                });
+            }
+            self.send_calls.fetch_add(1, Ordering::SeqCst);
+            let parsed: serde_json::Value =
+                serde_json::from_str(&request.body).unwrap_or(serde_json::Value::Null);
+            self.sends.lock().unwrap().push(CapturedSend {
+                authorization: request.authorization.unwrap_or_default(),
+                body: parsed,
+            });
+            let mode = *self.mode.lock().unwrap();
+            let response = match mode {
+                MockMode::Normal => FcmHttpResponse {
+                    status: 200,
+                    body: serde_json::json!({
+                        "name": format!("projects/{}/messages/1", FCM_PROJECT_ID)
+                    })
+                    .to_string(),
+                },
+                MockMode::Unregistered => FcmHttpResponse {
+                    status: 404,
+                    body: serde_json::json!({
+                        "error": {
+                            "code": 404,
+                            "message": "Requested entity was not found.",
+                            "status": "NOT_FOUND",
+                            "details": [{
+                                "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
+                                "errorCode": "UNREGISTERED"
+                            }]
+                        }
+                    })
+                    .to_string(),
+                },
+                MockMode::Fail500 => FcmHttpResponse {
+                    status: 500,
+                    body: "boom".to_string(),
+                },
+                MockMode::UnauthorizedOnce => {
+                    let mut served = self.unauthorized_served.lock().unwrap();
+                    if *served {
+                        FcmHttpResponse {
+                            status: 200,
+                            body: serde_json::json!({
+                                "name": format!("projects/{}/messages/2", FCM_PROJECT_ID)
+                            })
+                            .to_string(),
+                        }
+                    } else {
+                        *served = true;
+                        FcmHttpResponse {
+                            status: 401,
+                            body: serde_json::json!({"error": {"code": 401, "status": "UNAUTHENTICATED"}})
+                                .to_string(),
+                        }
+                    }
+                }
+                MockMode::TokenFail => FcmHttpResponse {
+                    status: 500,
+                    body: "token endpoint down".to_string(),
+                },
+            };
+            Some(response)
+        })
     }
 }
 
-async fn spawn_mock_fcm() -> (String, Arc<MockFcm>) {
-    let mock = MockFcm::new();
-    let app = axum::Router::new()
-        .route("/token", axum::routing::post(mock_token))
-        .route(
-            "/v1/projects/{project}/messages:send",
-            axum::routing::post(mock_send),
-        )
-        .with_state(mock.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    (format!("http://{}", addr), mock)
-}
-
-fn test_config(mock_base: &str) -> HostConfig {
+fn test_config() -> HostConfig {
     HostConfig {
         rate_limit_max: 1000,
         global_rate_limit_max: 10000,
         presence_window_secs: 1,
         fcm: FcmConfig {
             project_id: FCM_PROJECT_ID.to_string(),
-            token_url: format!("{}/token", mock_base),
-            base_url: mock_base.to_string(),
+            token_url: TEST_TOKEN_URL.to_string(),
+            base_url: TEST_FCM_BASE_URL.to_string(),
             scope: FCM_SCOPE.to_string(),
             request_timeout_secs: 10,
             min_interval_secs: 0,
@@ -250,25 +245,74 @@ fn test_config(mock_base: &str) -> HostConfig {
     }
 }
 
-async fn serve(state: Arc<HostState>) -> NanaClient {
-    let app = build_router(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap();
-    });
-    NanaClient::new(&format!("http://{}", addr))
+async fn bind_test_port() -> tokio::net::TcpListener {
+    for _ in 0..200 {
+        match tokio::net::TcpListener::bind(TEST_BIND_ADDR).await {
+            Ok(listener) => return listener,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+        }
+    }
+    tokio::net::TcpListener::bind(TEST_BIND_ADDR).await.unwrap()
 }
 
-async fn spawn_server(config: HostConfig) -> (NanaClient, Arc<HostState>) {
-    let state = Arc::new(HostState::in_memory(config).unwrap());
-    let client = serve(state.clone()).await;
-    (client, state)
+struct TestServer {
+    client: NanaClient,
+    state: Arc<HostState>,
+    mock: Arc<MockFcm>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl TestServer {
+    async fn start(config: HostConfig) -> Self {
+        let guard = TEST_PORT_LOCK.lock().await;
+        let mock = MockFcm::new();
+        let state = Arc::new(HostState::in_memory(config).unwrap());
+        state.set_fcm_transport(mock.clone());
+        let app = build_router(state.clone());
+        let listener = bind_test_port().await;
+        let (shutdown, receiver) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = receiver.await;
+            })
+            .await
+            .unwrap();
+        });
+        Self {
+            client: NanaClient::new(TEST_HOST_BASE),
+            state,
+            mock,
+            shutdown: Some(shutdown),
+            task: Some(task),
+            _guard: guard,
+        }
+    }
+
+    async fn start_pair() -> (Self, AccountSession, AccountSession) {
+        let env = Self::start(test_config()).await;
+        let (_, mochi) =
+            pair_and_login(&env.client, &env.state, "mochi", "correct-horse-1", "Mochi").await;
+        let (_, nana) =
+            pair_and_login(&env.client, &env.state, "nana", "correct-horse-2", "Nana").await;
+        (env, mochi, nana)
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 fn generic() -> (u16, String) {
@@ -300,20 +344,14 @@ async fn pair_and_login(
     (keypair, account_session)
 }
 
-async fn setup_pair(mock_base: &str) -> (NanaClient, Arc<HostState>, AccountSession, AccountSession) {
-    let (client, state) = spawn_server(test_config(mock_base)).await;
-    let (_, mochi) = pair_and_login(&client, &state, "mochi", "correct-horse-1", "Mochi").await;
-    let (_, nana) = pair_and_login(&client, &state, "nana", "correct-horse-2", "Nana").await;
-    (client, state, mochi, nana)
-}
-
 #[test]
 fn jwt_claims_shape_and_signature() {
     let (private, public) = test_keypair();
     let token_url = "https://oauth2.googleapis.com/token";
     let json = service_account_json(&private, token_url);
     let account = parse_service_account(&json, FCM_PROJECT_ID).unwrap();
-    let jwt = build_service_account_jwt(&account, token_url, FCM_SCOPE, 1_700_000_000, 3600).unwrap();
+    let jwt =
+        build_service_account_jwt(&account, token_url, FCM_SCOPE, 1_700_000_000, 3600).unwrap();
     let parts: Vec<&str> = jwt.split('.').collect();
     assert_eq!(parts.len(), 3);
     let header: serde_json::Value =
@@ -349,7 +387,8 @@ fn service_account_validation() {
     wrong_project["project_id"] = serde_json::json!("someone-elses-project");
     assert!(parse_service_account(&wrong_project.to_string(), FCM_PROJECT_ID).is_none());
     let mut bad_key: serde_json::Value = serde_json::from_str(&json).unwrap();
-    bad_key["private_key"] = serde_json::json!("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n");
+    bad_key["private_key"] =
+        serde_json::json!("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n");
     assert!(parse_service_account(&bad_key.to_string(), FCM_PROJECT_ID).is_none());
     let mut bad_email: serde_json::Value = serde_json::from_str(&json).unwrap();
     bad_email["client_email"] = serde_json::json!("not-an-email");
@@ -361,13 +400,12 @@ fn service_account_validation() {
 
 #[tokio::test]
 async fn push_sends_data_only_payload_to_registered_fid() {
-    let (mock_base, mock) = spawn_mock_fcm().await;
-    let (client, state, _mochi, nana) = setup_pair(&mock_base).await;
+    let (env, _mochi, nana) = TestServer::start_pair().await;
+    let client = &env.client;
+    let state = &env.state;
+    let mock = &env.mock;
     let (private, _) = test_keypair();
-    assert!(state.set_fcm_service_account(&service_account_json(
-        &private,
-        &format!("{}/token", mock_base)
-    )));
+    assert!(state.set_fcm_service_account(&service_account_json(&private, TEST_TOKEN_URL)));
     assert!(state.fcm_configured());
     client
         .fcm_register(&nana, "nanaFidExample1234567890")
@@ -407,19 +445,18 @@ async fn push_sends_data_only_payload_to_registered_fid() {
     let claims: serde_json::Value =
         serde_json::from_slice(&base64_url_decode(assertion.split('.').nth(1).unwrap()).unwrap())
             .unwrap();
-    assert_eq!(claims["aud"], format!("{}/token", mock_base));
+    assert_eq!(claims["aud"], TEST_TOKEN_URL);
     assert_eq!(claims["scope"], FCM_SCOPE);
 }
 
 #[tokio::test]
 async fn push_targets_only_recipient_account() {
-    let (mock_base, mock) = spawn_mock_fcm().await;
-    let (client, state, mochi, nana) = setup_pair(&mock_base).await;
+    let (env, mochi, nana) = TestServer::start_pair().await;
+    let client = &env.client;
+    let state = &env.state;
+    let mock = &env.mock;
     let (private, _) = test_keypair();
-    assert!(state.set_fcm_service_account(&service_account_json(
-        &private,
-        &format!("{}/token", mock_base)
-    )));
+    assert!(state.set_fcm_service_account(&service_account_json(&private, TEST_TOKEN_URL)));
     client
         .fcm_register(&mochi, "mochiFidExample123456789")
         .await
@@ -438,13 +475,12 @@ async fn push_targets_only_recipient_account() {
 
 #[tokio::test]
 async fn unregistered_fid_is_cleaned_up() {
-    let (mock_base, mock) = spawn_mock_fcm().await;
-    let (client, state, _mochi, nana) = setup_pair(&mock_base).await;
+    let (env, _mochi, nana) = TestServer::start_pair().await;
+    let client = &env.client;
+    let state = &env.state;
+    let mock = &env.mock;
     let (private, _) = test_keypair();
-    assert!(state.set_fcm_service_account(&service_account_json(
-        &private,
-        &format!("{}/token", mock_base)
-    )));
+    assert!(state.set_fcm_service_account(&service_account_json(&private, TEST_TOKEN_URL)));
     client
         .fcm_register(&nana, "staleFidExample123456789")
         .await
@@ -464,13 +500,12 @@ async fn unregistered_fid_is_cleaned_up() {
 
 #[tokio::test]
 async fn upstream_failure_keeps_registration() {
-    let (mock_base, mock) = spawn_mock_fcm().await;
-    let (client, state, _mochi, nana) = setup_pair(&mock_base).await;
+    let (env, _mochi, nana) = TestServer::start_pair().await;
+    let client = &env.client;
+    let state = &env.state;
+    let mock = &env.mock;
     let (private, _) = test_keypair();
-    assert!(state.set_fcm_service_account(&service_account_json(
-        &private,
-        &format!("{}/token", mock_base)
-    )));
+    assert!(state.set_fcm_service_account(&service_account_json(&private, TEST_TOKEN_URL)));
     client
         .fcm_register(&nana, "nanaFidExample1234567890")
         .await
@@ -488,13 +523,12 @@ async fn upstream_failure_keeps_registration() {
 
 #[tokio::test]
 async fn token_failure_sends_nothing() {
-    let (mock_base, mock) = spawn_mock_fcm().await;
-    let (client, state, _mochi, nana) = setup_pair(&mock_base).await;
+    let (env, _mochi, nana) = TestServer::start_pair().await;
+    let client = &env.client;
+    let state = &env.state;
+    let mock = &env.mock;
     let (private, _) = test_keypair();
-    assert!(state.set_fcm_service_account(&service_account_json(
-        &private,
-        &format!("{}/token", mock_base)
-    )));
+    assert!(state.set_fcm_service_account(&service_account_json(&private, TEST_TOKEN_URL)));
     client
         .fcm_register(&nana, "nanaFidExample1234567890")
         .await
@@ -510,13 +544,12 @@ async fn token_failure_sends_nothing() {
 
 #[tokio::test]
 async fn unauthorized_refreshes_token_and_retries_once() {
-    let (mock_base, mock) = spawn_mock_fcm().await;
-    let (client, state, _mochi, nana) = setup_pair(&mock_base).await;
+    let (env, _mochi, nana) = TestServer::start_pair().await;
+    let client = &env.client;
+    let state = &env.state;
+    let mock = &env.mock;
     let (private, _) = test_keypair();
-    assert!(state.set_fcm_service_account(&service_account_json(
-        &private,
-        &format!("{}/token", mock_base)
-    )));
+    assert!(state.set_fcm_service_account(&service_account_json(&private, TEST_TOKEN_URL)));
     client
         .fcm_register(&nana, "nanaFidExample1234567890")
         .await
@@ -532,13 +565,12 @@ async fn unauthorized_refreshes_token_and_retries_once() {
 
 #[tokio::test]
 async fn access_token_is_cached_across_pushes() {
-    let (mock_base, mock) = spawn_mock_fcm().await;
-    let (client, state, _mochi, nana) = setup_pair(&mock_base).await;
+    let (env, _mochi, nana) = TestServer::start_pair().await;
+    let client = &env.client;
+    let state = &env.state;
+    let mock = &env.mock;
     let (private, _) = test_keypair();
-    assert!(state.set_fcm_service_account(&service_account_json(
-        &private,
-        &format!("{}/token", mock_base)
-    )));
+    assert!(state.set_fcm_service_account(&service_account_json(&private, TEST_TOKEN_URL)));
     client
         .fcm_register(&nana, "nanaFidExample1234567890")
         .await
@@ -552,13 +584,12 @@ async fn access_token_is_cached_across_pushes() {
 
 #[tokio::test]
 async fn online_recipient_gets_no_push() {
-    let (mock_base, mock) = spawn_mock_fcm().await;
-    let (client, state, _mochi, nana) = setup_pair(&mock_base).await;
+    let (env, _mochi, nana) = TestServer::start_pair().await;
+    let client = &env.client;
+    let state = &env.state;
+    let mock = &env.mock;
     let (private, _) = test_keypair();
-    assert!(state.set_fcm_service_account(&service_account_json(
-        &private,
-        &format!("{}/token", mock_base)
-    )));
+    assert!(state.set_fcm_service_account(&service_account_json(&private, TEST_TOKEN_URL)));
     client
         .fcm_register(&nana, "nanaFidExample1234567890")
         .await
@@ -571,8 +602,10 @@ async fn online_recipient_gets_no_push() {
 
 #[tokio::test]
 async fn not_configured_skips_without_calls() {
-    let (mock_base, mock) = spawn_mock_fcm().await;
-    let (client, state, _mochi, nana) = setup_pair(&mock_base).await;
+    let (env, _mochi, nana) = TestServer::start_pair().await;
+    let client = &env.client;
+    let state = &env.state;
+    let mock = &env.mock;
     client
         .fcm_register(&nana, "nanaFidExample1234567890")
         .await
@@ -587,17 +620,16 @@ async fn not_configured_skips_without_calls() {
 
 #[tokio::test]
 async fn debounce_coalesces_rapid_pushes() {
-    let (mock_base, mock) = spawn_mock_fcm().await;
-    let mut config = test_config(&mock_base);
+    let mut config = test_config();
     config.fcm.min_interval_secs = 60;
-    let (client, state) = spawn_server(config).await;
+    let env = TestServer::start(config).await;
+    let client = &env.client;
+    let state = &env.state;
+    let mock = &env.mock;
     let (_, _mochi) = pair_and_login(&client, &state, "mochi", "correct-horse-1", "Mochi").await;
     let (_, nana) = pair_and_login(&client, &state, "nana", "correct-horse-2", "Nana").await;
     let (private, _) = test_keypair();
-    assert!(state.set_fcm_service_account(&service_account_json(
-        &private,
-        &format!("{}/token", mock_base)
-    )));
+    assert!(state.set_fcm_service_account(&service_account_json(&private, TEST_TOKEN_URL)));
     client
         .fcm_register(&nana, "nanaFidExample1234567890")
         .await
@@ -615,13 +647,12 @@ async fn debounce_coalesces_rapid_pushes() {
 
 #[tokio::test]
 async fn mls_send_pushes_to_offline_partner() {
-    let (mock_base, mock) = spawn_mock_fcm().await;
-    let (client, state, mochi, nana) = setup_pair(&mock_base).await;
+    let (env, mochi, nana) = TestServer::start_pair().await;
+    let client = &env.client;
+    let state = &env.state;
+    let mock = &env.mock;
     let (private, _) = test_keypair();
-    assert!(state.set_fcm_service_account(&service_account_json(
-        &private,
-        &format!("{}/token", mock_base)
-    )));
+    assert!(state.set_fcm_service_account(&service_account_json(&private, TEST_TOKEN_URL)));
     client
         .fcm_register(&nana, "nanaFidExample1234567890")
         .await
@@ -655,13 +686,12 @@ async fn mls_send_pushes_to_offline_partner() {
 
 #[tokio::test]
 async fn mls_send_skips_push_for_online_partner() {
-    let (mock_base, mock) = spawn_mock_fcm().await;
-    let (client, state, mochi, nana) = setup_pair(&mock_base).await;
+    let (env, mochi, nana) = TestServer::start_pair().await;
+    let client = &env.client;
+    let state = &env.state;
+    let mock = &env.mock;
     let (private, _) = test_keypair();
-    assert!(state.set_fcm_service_account(&service_account_json(
-        &private,
-        &format!("{}/token", mock_base)
-    )));
+    assert!(state.set_fcm_service_account(&service_account_json(&private, TEST_TOKEN_URL)));
     client
         .fcm_register(&nana, "nanaFidExample1234567890")
         .await
@@ -677,17 +707,16 @@ async fn mls_send_skips_push_for_online_partner() {
 
 #[tokio::test]
 async fn presence_transition_pushes_to_offline_partner() {
-    let (mock_base, mock) = spawn_mock_fcm().await;
-    let mut config = test_config(&mock_base);
+    let mut config = test_config();
     config.presence_window_secs = 1;
-    let (client, state) = spawn_server(config).await;
+    let env = TestServer::start(config).await;
+    let client = &env.client;
+    let state = &env.state;
+    let mock = &env.mock;
     let (_, mochi) = pair_and_login(&client, &state, "mochi", "correct-horse-1", "Mochi").await;
     let (_, nana) = pair_and_login(&client, &state, "nana", "correct-horse-2", "Nana").await;
     let (private, _) = test_keypair();
-    assert!(state.set_fcm_service_account(&service_account_json(
-        &private,
-        &format!("{}/token", mock_base)
-    )));
+    assert!(state.set_fcm_service_account(&service_account_json(&private, TEST_TOKEN_URL)));
     client
         .fcm_register(&nana, "nanaFidExample1234567890")
         .await
@@ -730,8 +759,9 @@ async fn presence_transition_pushes_to_offline_partner() {
 
 #[tokio::test]
 async fn registration_requires_account_session() {
-    let (mock_base, _mock) = spawn_mock_fcm().await;
-    let (client, state) = spawn_server(test_config(&mock_base)).await;
+    let env = TestServer::start(test_config()).await;
+    let client = &env.client;
+    let state = &env.state;
     let (_, mochi) = pair_and_login(&client, &state, "mochi", "correct-horse-1", "Mochi").await;
     let (nana_keypair, nana) =
         pair_and_login(&client, &state, "nana", "correct-horse-2", "Nana").await;
@@ -775,13 +805,12 @@ async fn registration_requires_account_session() {
 
 #[tokio::test]
 async fn reregistration_replaces_device_fid() {
-    let (mock_base, mock) = spawn_mock_fcm().await;
-    let (client, state, _mochi, nana) = setup_pair(&mock_base).await;
+    let (env, _mochi, nana) = TestServer::start_pair().await;
+    let client = &env.client;
+    let state = &env.state;
+    let mock = &env.mock;
     let (private, _) = test_keypair();
-    assert!(state.set_fcm_service_account(&service_account_json(
-        &private,
-        &format!("{}/token", mock_base)
-    )));
+    assert!(state.set_fcm_service_account(&service_account_json(&private, TEST_TOKEN_URL)));
     client
         .fcm_register(&nana, "firstFidExample123456789")
         .await
@@ -801,15 +830,14 @@ async fn reregistration_replaces_device_fid() {
 
 #[tokio::test]
 async fn service_account_import_persists_with_restricted_permissions() {
-    let (mock_base, _mock) = spawn_mock_fcm().await;
     let dir = std::env::temp_dir().join(format!("nana-m5-fcm-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("nana-host.db");
     let (private, _) = test_keypair();
-    let json = service_account_json(&private, &format!("{}/token", mock_base));
+    let json = service_account_json(&private, TEST_TOKEN_URL);
     {
-        let state = HostState::open(db_path.to_str().unwrap(), test_config(&mock_base)).unwrap();
+        let state = HostState::open(db_path.to_str().unwrap(), test_config()).unwrap();
         assert!(!state.fcm_configured());
         assert!(!state.set_fcm_service_account("not json"));
         assert!(!state.fcm_configured());
@@ -821,13 +849,17 @@ async fn service_account_import_persists_with_restricted_permissions() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&stored_path).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&stored_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600);
     }
     let stored = std::fs::read_to_string(&stored_path).unwrap();
     assert_eq!(stored.trim(), json.trim());
     {
-        let state = HostState::open(db_path.to_str().unwrap(), test_config(&mock_base)).unwrap();
+        let state = HostState::open(db_path.to_str().unwrap(), test_config()).unwrap();
         assert!(state.fcm_configured());
         assert!(state.clear_fcm_service_account());
         assert!(!state.fcm_configured());

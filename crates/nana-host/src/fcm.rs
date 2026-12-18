@@ -6,6 +6,9 @@ use rsa::{Pkcs1v15Sign, RsaPrivateKey};
 use rusqlite::params;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::{now_ms, now_seconds, HostState};
@@ -107,6 +110,61 @@ pub struct CachedToken {
 struct TokenResponse {
     access_token: String,
     expires_in: Option<i64>,
+}
+
+pub struct FcmHttpRequest {
+    pub url: String,
+    pub authorization: Option<String>,
+    pub content_type: String,
+    pub body: String,
+    pub timeout: Duration,
+}
+
+pub struct FcmHttpResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+pub trait FcmTransport: Send + Sync {
+    fn post<'a>(
+        &'a self,
+        request: FcmHttpRequest,
+    ) -> Pin<Box<dyn Future<Output = Option<FcmHttpResponse>> + Send + 'a>>;
+}
+
+pub struct ReqwestFcmTransport {
+    client: reqwest::Client,
+}
+
+impl ReqwestFcmTransport {
+    pub fn new() -> Self {
+        Self {
+            client: reqwest::Client::new(),
+        }
+    }
+}
+
+impl FcmTransport for ReqwestFcmTransport {
+    fn post<'a>(
+        &'a self,
+        request: FcmHttpRequest,
+    ) -> Pin<Box<dyn Future<Output = Option<FcmHttpResponse>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut builder = self
+                .client
+                .post(&request.url)
+                .header("Content-Type", request.content_type)
+                .timeout(request.timeout)
+                .body(request.body);
+            if let Some(authorization) = request.authorization {
+                builder = builder.header("Authorization", authorization);
+            }
+            let response = builder.send().await.ok()?;
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap_or_default();
+            Some(FcmHttpResponse { status, body })
+        })
+    }
 }
 
 const BASE64_URL_ALPHABET: &[u8; 64] =
@@ -349,6 +407,24 @@ fn log_fcm_failure(code: &str) {
 }
 
 impl HostState {
+    pub fn set_fcm_transport(&self, transport: Arc<dyn FcmTransport>) {
+        {
+            let mut guard = self
+                .fcm_transport
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *guard = transport;
+        }
+        self.clear_fcm_token_cache();
+    }
+
+    fn fcm_transport(&self) -> Arc<dyn FcmTransport> {
+        self.fcm_transport
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
     pub fn fcm_configured(&self) -> bool {
         self.fcm_account
             .lock()
@@ -542,19 +618,20 @@ impl HostState {
             jwt
         );
         let response = self
-            .fcm_http
-            .post(&token_url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .timeout(Duration::from_secs(self.config.fcm.request_timeout_secs))
-            .body(body)
-            .send()
-            .await
-            .ok()?;
-        if response.status().as_u16() != 200 {
+            .fcm_transport()
+            .post(FcmHttpRequest {
+                url: token_url,
+                authorization: None,
+                content_type: "application/x-www-form-urlencoded".to_string(),
+                body,
+                timeout: Duration::from_secs(self.config.fcm.request_timeout_secs),
+            })
+            .await?;
+        if response.status != 200 {
             log_fcm_failure("token");
             return None;
         }
-        let parsed: TokenResponse = response.json().await.ok()?;
+        let parsed: TokenResponse = serde_json::from_str(&response.body).ok()?;
         if parsed.access_token.is_empty() || parsed.access_token.len() > 4096 {
             log_fcm_failure("token");
             return None;
@@ -587,21 +664,20 @@ impl HostState {
         );
         let payload = build_send_payload(fid, push_type).to_string();
         let response = self
-            .fcm_http
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", access_token))
-            .header("Content-Type", "application/json")
-            .timeout(Duration::from_secs(self.config.fcm.request_timeout_secs))
-            .body(payload)
-            .send()
+            .fcm_transport()
+            .post(FcmHttpRequest {
+                url,
+                authorization: Some(format!("Bearer {}", access_token)),
+                content_type: "application/json".to_string(),
+                body: payload,
+                timeout: Duration::from_secs(self.config.fcm.request_timeout_secs),
+            })
             .await
-            .map_err(|_| FcmSendError::Transient)?;
-        let status = response.status().as_u16();
-        if status == 200 {
+            .ok_or(FcmSendError::Transient)?;
+        if response.status == 200 {
             return Ok(());
         }
-        let text = response.text().await.unwrap_or_default();
-        Err(classify_send_error(status, &text))
+        Err(classify_send_error(response.status, &response.body))
     }
 
     pub async fn push_to_account(&self, account_id: i64, push_type: &str) -> FcmPushReport {
