@@ -1,3 +1,5 @@
+pub mod sync;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -151,6 +153,27 @@ pub struct MlsMessageEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MlsInboxResponse {
     pub messages: Vec<MlsMessageEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeResponse {
+    pub host_unix_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MlsAckRequest {
+    pub ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlobUploadResponse {
+    pub blob_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresenceResponse {
+    pub partner_online: bool,
+    pub partner_last_seen_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
