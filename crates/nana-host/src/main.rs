@@ -5,10 +5,12 @@ use std::{env, net::SocketAddr, process::ExitCode, sync::Arc};
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
-    if args.get(1).map(String::as_str) == Some("pair") {
-        return pair_device(args.get(2));
+    match args.get(1).map(String::as_str) {
+        Some("pair") => pair_device(args.get(2)),
+        Some("pairing-window") => pairing_window(),
+        Some("reset-password") => reset_password(args.get(2)),
+        _ => serve().await,
     }
-    serve().await
 }
 
 fn pair_device(encoded_key: Option<&String>) -> ExitCode {
@@ -40,6 +42,53 @@ fn pair_device(encoded_key: Option<&String>) -> ExitCode {
         }
         Err(error) => {
             eprintln!("{}", error);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn pairing_window() -> ExitCode {
+    let state = match open_state() {
+        Ok(state) => state,
+        Err(message) => {
+            eprintln!("{}", message);
+            return ExitCode::FAILURE;
+        }
+    };
+    match state.open_pairing_window() {
+        Ok(code) => {
+            println!("{}", code);
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{}", error);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn reset_password(username: Option<&String>) -> ExitCode {
+    let username = match username {
+        Some(value) => value,
+        None => {
+            eprintln!("usage: nana-host reset-password <username>");
+            return ExitCode::FAILURE;
+        }
+    };
+    let state = match open_state() {
+        Ok(state) => state,
+        Err(message) => {
+            eprintln!("{}", message);
+            return ExitCode::FAILURE;
+        }
+    };
+    match state.issue_password_reset_code(username) {
+        Some(code) => {
+            println!("{}", code);
+            ExitCode::SUCCESS
+        }
+        None => {
+            eprintln!("account not found");
             ExitCode::FAILURE
         }
     }
