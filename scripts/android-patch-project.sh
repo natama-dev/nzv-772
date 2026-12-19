@@ -49,7 +49,19 @@ cp "$icon_src/drawable/ic_launcher_background.png" "$app_res/drawable/ic_launche
 cp "$icon_src/drawable/ic_launcher_foreground.png" "$app_res/drawable/ic_launcher_foreground.png"
 cp "$icon_src/mipmap-anydpi-v26/ic_launcher.xml" "$app_res/mipmap-anydpi-v26/ic_launcher.xml"
 cp "$icon_src/mipmap-anydpi-v26/ic_launcher_round.xml" "$app_res/mipmap-anydpi-v26/ic_launcher_round.xml"
+for required in \
+    "$app_res/drawable/ic_launcher_foreground.png" \
+    "$app_res/drawable/ic_launcher_background.png" \
+    "$app_res/mipmap-anydpi-v26/ic_launcher.xml" \
+    "$app_res/mipmap-anydpi-v26/ic_launcher_round.xml" \
+    "$app_res/mipmap-xxxhdpi/ic_launcher.png" \
+    "$app_res/mipmap-xxxhdpi/ic_launcher_round.png"; do
+    test -f "$required" || { echo "patch failed: icon file missing after copy: $required" >&2; exit 1; }
+done
+test ! -f "$app_res/drawable-v24/ic_launcher_foreground.xml" || { echo "patch failed: template foreground vector still present" >&2; exit 1; }
+test ! -f "$app_res/drawable/ic_launcher_background.xml" || { echo "patch failed: template background vector still present" >&2; exit 1; }
 echo "icon patch ok: $kind"
+ls "$app_res/drawable" "$app_res/mipmap-anydpi-v26" "$app_res/mipmap-xxxhdpi"
 
 if test "$kind" = "nobar"; then
     cp "$repo_root/apps/nana-app/google-services.json" "$gradle_root/app/google-services.json"

@@ -622,7 +622,8 @@ jobs:
             test -n "$main_so" && cp "$main_so" "$app_root/app/src/main/jniLibs/x86_64/libmain.so"
           fi
           test -f "$app_root/app/src/main/jniLibs/x86_64/libmain.so" || { echo "::error title=smoke libmain missing::no x86_64 libmain.so for nana-app"; exit 1; }
-          scripts/android-patch-project.sh "$app_root" nobar 1.0.2 3
+          scripts/android-patch-project.sh "$app_root" nobar 1.0.2 3 > patch-smoke-app.log 2>&1 || { cat patch-smoke-app.log; python3 -c "import sys; data=open('patch-smoke-app.log').read()[-4000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=smoke nobar patch failed::' + data)"; exit 1; }
+          cat patch-smoke-app.log
           (cd "$app_root" && ./gradlew assembleDebug --console=plain) > gradle-smoke-app.log 2>&1
           code=$?
           tail -40 gradle-smoke-app.log
@@ -648,7 +649,8 @@ jobs:
             test -n "$main_so" && cp "$main_so" "$host_root/app/src/main/jniLibs/x86_64/libmain.so"
           fi
           test -f "$host_root/app/src/main/jniLibs/x86_64/libmain.so" || { echo "::error title=smoke host libmain missing::no x86_64 libmain.so for nana-host-app"; exit 1; }
-          scripts/android-patch-project.sh "$host_root" host 1.0.1 2
+          scripts/android-patch-project.sh "$host_root" host 1.0.1 2 > patch-smoke-host.log 2>&1 || { cat patch-smoke-host.log; python3 -c "import sys; data=open('patch-smoke-host.log').read()[-4000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=smoke host patch failed::' + data)"; exit 1; }
+          cat patch-smoke-host.log
           (cd "$host_root" && ./gradlew assembleDebug --console=plain) > gradle-smoke-host.log 2>&1
           code=$?
           tail -40 gradle-smoke-host.log
