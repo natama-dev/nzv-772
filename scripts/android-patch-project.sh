@@ -85,4 +85,5 @@ assert 'com.google.gms.google-services' in open(app_path).read(), 'google-servic
 print('google-services patch ok')
 PYEOF
 fi
+rm -rf "$gradle_root/app/build" "$gradle_root/build"
 echo "android project patch ok: $kind $version_name/$version_code"
