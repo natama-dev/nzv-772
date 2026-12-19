@@ -681,9 +681,9 @@ jobs:
             adb logcat -c
             adb shell am start -n com.nanaimut.bgt/dev.dioxus.main.MainActivity
             sleep 25
-            adb shell pidof com.nanaimut.bgt > nobar-pid.txt || { echo "nobar process not alive after launch"; adb logcat -d > logcat-nobar.txt; exit 1; }
+            adb shell pidof com.nanaimut.bgt > nobar-pid.txt || { echo "nobar process not alive after launch"; adb logcat -d > logcat-nobar.txt; python3 -c "data=open('logcat-nobar.txt',errors='replace').read()[-8000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=nobar not alive::' + data)"; exit 1; }
             adb shell dumpsys activity activities > activities-nobar.txt
-            grep -q "com.nanaimut.bgt" activities-nobar.txt || { echo "nobar activity not in dumpsys"; exit 1; }
+            grep -q "com.nanaimut.bgt" activities-nobar.txt || { echo "nobar activity not in dumpsys"; python3 -c "data=open('activities-nobar.txt',errors='replace').read()[-4000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=nobar dumpsys::' + data)"; exit 1; }
             adb logcat -d > logcat-nobar.txt
             python3 -c "
             import sys
@@ -694,6 +694,7 @@ jobs:
                     if any('com.nanaimut.bgt' in entry for entry in window):
                         print('nobar FATAL EXCEPTION found:')
                         print('\n'.join(window))
+                        print('::error title=nobar fatal::' + '\n'.join(window).replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'))
                         sys.exit(1)
             print('nobar logcat clean')
             "
@@ -703,9 +704,9 @@ jobs:
             adb logcat -c
             adb shell am start -n com.nanaimut.host/dev.dioxus.main.MainActivity
             sleep 20
-            adb shell pidof com.nanaimut.host > host-pid.txt || { echo "host process not alive after launch"; adb logcat -d > logcat-host.txt; exit 1; }
+            adb shell pidof com.nanaimut.host > host-pid.txt || { echo "host process not alive after launch"; adb logcat -d > logcat-host.txt; python3 -c "data=open('logcat-host.txt',errors='replace').read()[-8000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=host not alive::' + data)"; exit 1; }
             adb shell dumpsys activity activities > activities-host.txt
-            grep -q "com.nanaimut.host" activities-host.txt || { echo "host activity not in dumpsys"; exit 1; }
+            grep -q "com.nanaimut.host" activities-host.txt || { echo "host activity not in dumpsys"; python3 -c "data=open('activities-host.txt',errors='replace').read()[-4000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=host dumpsys::' + data)"; exit 1; }
             adb logcat -d > logcat-host.txt
             python3 -c "
             import sys
@@ -716,6 +717,7 @@ jobs:
                     if any('com.nanaimut.host' in entry for entry in window):
                         print('host FATAL EXCEPTION found:')
                         print('\n'.join(window))
+                        print('::error title=host fatal::' + '\n'.join(window).replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'))
                         sys.exit(1)
             print('host logcat clean')
             "
