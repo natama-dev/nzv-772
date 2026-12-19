@@ -677,8 +677,10 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: |
-            adb install -r dist/nana-imut-smoke.apk
+            echo "::notice title=smoke phase::install nobar"
+            adb install -r dist/nana-imut-smoke.apk || { echo "::error title=nobar install failed::adb install nobar failed"; exit 1; }
             adb logcat -c
+            echo "::notice title=smoke phase::start nobar"
             adb shell am start -n com.nanaimut.bgt/dev.dioxus.main.MainActivity
             sleep 25
             adb shell pidof com.nanaimut.bgt > nobar-pid.txt || { echo "nobar process not alive after launch"; adb logcat -d > logcat-nobar.txt; python3 -c "ls=open('logcat-nobar.txt',errors='replace').read().splitlines(); hits=[i for i,l in enumerate(ls) if any(k in l for k in ('FATAL EXCEPTION','AndroidRuntime','UnsatisfiedLinkError','signal 11','signal 6','Abort message'))]; sel=[]; [sel.extend(ls[max(0,i-2):i+40]) for i in hits[:2]]; died=[l for l in ls if 'com.nanaimut.bgt' in l and ('died' in l or 'Killed' in l or 'signal' in l)]; data=(chr(10).join(sel) + chr(10) + chr(10).join(died[-5:]))[:8000].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=nobar not alive::' + (data or 'no crash lines matched'))"; exit 1; }
@@ -698,10 +700,13 @@ jobs:
                         sys.exit(1)
             print('nobar logcat clean')
             "
-            adb shell screencap -p /sdcard/nobar-smoke.png
-            adb pull /sdcard/nobar-smoke.png nobar-smoke.png
-            adb install -r dist/nana-host-smoke.apk
+            echo "::notice title=smoke phase::nobar alive, screenshot"
+            adb shell screencap -p /sdcard/nobar-smoke.png || { echo "::error title=nobar screencap failed::screencap nobar failed"; exit 1; }
+            adb pull /sdcard/nobar-smoke.png nobar-smoke.png || { echo "::error title=nobar pull failed::pull nobar screenshot failed"; exit 1; }
+            echo "::notice title=smoke phase::install host"
+            adb install -r dist/nana-host-smoke.apk || { echo "::error title=host install failed::adb install host failed"; exit 1; }
             adb logcat -c
+            echo "::notice title=smoke phase::start host"
             adb shell am start -n com.nanaimut.host/dev.dioxus.main.MainActivity
             sleep 20
             adb shell pidof com.nanaimut.host > host-pid.txt || { echo "host process not alive after launch"; adb logcat -d > logcat-host.txt; python3 -c "ls=open('logcat-host.txt',errors='replace').read().splitlines(); hits=[i for i,l in enumerate(ls) if any(k in l for k in ('FATAL EXCEPTION','AndroidRuntime','UnsatisfiedLinkError','signal 11','signal 6','Abort message'))]; sel=[]; [sel.extend(ls[max(0,i-2):i+40]) for i in hits[:2]]; died=[l for l in ls if 'com.nanaimut.host' in l and ('died' in l or 'Killed' in l or 'signal' in l)]; data=(chr(10).join(sel) + chr(10) + chr(10).join(died[-5:]))[:8000].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=host not alive::' + (data or 'no crash lines matched'))"; exit 1; }
@@ -721,8 +726,10 @@ jobs:
                         sys.exit(1)
             print('host logcat clean')
             "
-            adb shell screencap -p /sdcard/host-smoke.png
-            adb pull /sdcard/host-smoke.png host-smoke.png
+            echo "::notice title=smoke phase::host alive, screenshot"
+            adb shell screencap -p /sdcard/host-smoke.png || { echo "::error title=host screencap failed::screencap host failed"; exit 1; }
+            adb pull /sdcard/host-smoke.png host-smoke.png || { echo "::error title=host pull failed::pull host screenshot failed"; exit 1; }
+            echo "::notice title=smoke phase::all smoke checks passed"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
