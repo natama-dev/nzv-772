@@ -143,21 +143,56 @@ pub fn delete_picked_original() -> bool {
 
 #[cfg(target_os = "android")]
 mod android_bridge {
-    use jni::objects::{JObject, JString, JValue};
+    use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
     use jni::JavaVM;
+    use std::sync::OnceLock;
+
+    static BRIDGE_CLASS: OnceLock<GlobalRef> = OnceLock::new();
 
     fn with_env<T>(action: impl FnOnce(&mut jni::JNIEnv) -> Option<T>) -> Option<T> {
         let context = ndk_context::android_context();
         let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }.ok()?;
         let mut env = vm.attach_current_thread().ok()?;
-        action(&mut env)
+        let result = action(&mut env);
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        result
+    }
+
+    fn bridge_class<'a>(env: &mut jni::JNIEnv<'a>) -> Option<JClass<'a>> {
+        if let Some(global) = BRIDGE_CLASS.get() {
+            return Some(JClass::from(env.new_local_ref(global.as_obj()).ok()?));
+        }
+        let context = ndk_context::android_context();
+        let activity = unsafe { JObject::from_raw(context.context().cast()) };
+        let loader = env
+            .call_method(&activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
+            .ok()?
+            .l()
+            .ok()?;
+        let name = env.new_string("dev.dioxus.main.HostBridge").ok()?;
+        let class_obj = env
+            .call_method(
+                &loader,
+                "loadClass",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[JValue::Object(&name)],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+        if let Ok(global) = env.new_global_ref(&class_obj) {
+            let _ = BRIDGE_CLASS.set(global);
+        }
+        Some(JClass::from(class_obj))
     }
 
     fn call_string_method(method: &str) -> Option<String> {
         with_env(|env| {
-            let class = env.find_class("dev/dioxus/main/HostBridge").ok()?;
+            let class = bridge_class(env)?;
             let value = env
-                .call_static_method(class, method, "()Ljava/lang/String;", &[])
+                .call_static_method(&class, method, "()Ljava/lang/String;", &[])
                 .ok()?;
             let object = value.l().ok()?;
             if object.is_null() {
@@ -170,9 +205,9 @@ mod android_bridge {
 
     fn call_bool_method(method: &str) -> Option<bool> {
         with_env(|env| {
-            let class = env.find_class("dev/dioxus/main/HostBridge").ok()?;
+            let class = bridge_class(env)?;
             let value = env
-                .call_static_method(class, method, "()Z", &[])
+                .call_static_method(&class, method, "()Z", &[])
                 .ok()?;
             value.z().ok()
         })
@@ -180,8 +215,8 @@ mod android_bridge {
 
     fn call_void_method(method: &str) {
         let _ = with_env(|env| {
-            let class = env.find_class("dev/dioxus/main/HostBridge").ok()?;
-            env.call_static_method(class, method, "()V", &[]).ok()?;
+            let class = bridge_class(env)?;
+            env.call_static_method(&class, method, "()V", &[]).ok()?;
             Some(())
         });
     }
@@ -217,12 +252,12 @@ mod android_bridge {
     pub fn pick_document(mime: &str) {
         let mime = mime.to_string();
         let _ = with_env(|env| {
-            let class = env.find_class("dev/dioxus/main/HostBridge").ok()?;
+            let class = bridge_class(env)?;
             let text = env.new_string(&mime).ok()?;
             let object = JObject::from(text);
             let value = JValue::Object(&object);
             env.call_static_method(
-                class,
+                &class,
                 "pickDocument",
                 "(Ljava/lang/String;)V",
                 &[value],
@@ -243,13 +278,13 @@ mod android_bridge {
     pub fn thumbnail_bytes(path: &str) -> Option<Vec<u8>> {
         let path = path.to_string();
         with_env(|env| {
-            let class = env.find_class("dev/dioxus/main/HostBridge").ok()?;
+            let class = bridge_class(env)?;
             let text = env.new_string(&path).ok()?;
             let object = JObject::from(text);
             let value = JValue::Object(&object);
             let result = env
                 .call_static_method(
-                    class,
+                    &class,
                     "thumbnailBytes",
                     "(Ljava/lang/String;)[B",
                     &[value],
