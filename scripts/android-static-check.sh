@@ -151,9 +151,11 @@ PYEOF
 
 if test "${NANA_REQUIRE_JNI_ONLOAD:-0}" = "1"; then
     if command -v readelf >/dev/null 2>&1; then
-        readelf -Ws "$work_dir/libmain.so" 2>/dev/null | grep -q ' JNI_OnLoad$' || fail "libmain.so does not export JNI_OnLoad"
+        readelf -Ws "$work_dir/libmain.so" > "$work_dir/symbols.txt" 2>/dev/null || true
+        grep -q ' JNI_OnLoad$' "$work_dir/symbols.txt" || fail "libmain.so does not export JNI_OnLoad"
     elif command -v nm >/dev/null 2>&1; then
-        nm -D "$work_dir/libmain.so" 2>/dev/null | grep -q ' T JNI_OnLoad$' || fail "libmain.so does not export JNI_OnLoad"
+        nm -D "$work_dir/libmain.so" > "$work_dir/symbols.txt" 2>/dev/null || true
+        grep -q ' T JNI_OnLoad$' "$work_dir/symbols.txt" || fail "libmain.so does not export JNI_OnLoad"
     else
         fail "neither readelf nor nm available for JNI_OnLoad check"
     fi
