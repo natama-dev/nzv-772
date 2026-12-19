@@ -4,7 +4,14 @@ import android.app.Activity
 
 object NanaNative {
     init {
-        System.loadLibrary("nana_app")
+        try {
+            System.loadLibrary("main")
+        } catch (ignored: UnsatisfiedLinkError) {
+            try {
+                System.loadLibrary("nana_app")
+            } catch (ignoredAgain: UnsatisfiedLinkError) {
+            }
+        }
     }
 
     external fun nativeInit(activity: Activity, filesDir: String)

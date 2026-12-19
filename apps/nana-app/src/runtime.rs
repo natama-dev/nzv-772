@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-pub const APP_VERSION: &str = "1.0.0";
+pub const APP_VERSION: &str = "1.0.2";
 pub const NOTIF_CHAT: i32 = 1001;
 pub const NOTIF_INVITE: i32 = 1002;
 pub const NOTIF_PARTNER: i32 = 1003;

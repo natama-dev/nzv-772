@@ -68,7 +68,7 @@ class NanaPlaybackService : MediaSessionService() {
         exoPlayer.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 when (playbackState) {
-                    Player.STATE_ENDED -> NanaNative.nativePlayerEvent(1, 0L, 0L, false, false, 1000, 0)
+                    Player.STATE_ENDED -> runCatching { NanaNative.nativePlayerEvent(1, 0L, 0L, false, false, 1000, 0) }
                     Player.STATE_BUFFERING -> reportTick()
                     Player.STATE_READY -> reportTick()
                     else -> Unit
@@ -80,7 +80,7 @@ class NanaPlaybackService : MediaSessionService() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                NanaNative.nativePlayerEvent(2, 0L, 0L, false, false, 1000, error.errorCode)
+                runCatching { NanaNative.nativePlayerEvent(2, 0L, 0L, false, false, 1000, error.errorCode) }
             }
         })
         val sessionActivity = packageManager.getLaunchIntentForPackage(packageName)?.let { intent ->

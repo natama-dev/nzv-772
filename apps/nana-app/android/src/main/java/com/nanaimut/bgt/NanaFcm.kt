@@ -26,7 +26,7 @@ object NanaFcm {
         if (enabled) {
             fetchFid { fid ->
                 if (fid != null) {
-                    NanaNative.nativeFcmToken(fid)
+                    runCatching { NanaNative.nativeFcmToken(fid) }
                 }
             }
         } else {
@@ -37,7 +37,7 @@ object NanaFcm {
     fun onFidMayHaveChanged() {
         fetchFid { fid ->
             if (fid != null) {
-                NanaNative.nativeFcmToken(fid)
+                runCatching { NanaNative.nativeFcmToken(fid) }
             }
         }
     }

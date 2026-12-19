@@ -171,24 +171,8 @@ jobs:
             echo "::error title=arm64 libmain missing::no arm64-v8a libmain.so after dx build"
             exit 1
           fi
-          python3 - "$gradle_root/app/build.gradle.kts" <<'PYEOF'
-          import re, sys
-          path = sys.argv[1]
-          text = open(path).read()
-          text, n_code = re.subn(r'versionCode\s*=?\s*\d+', 'versionCode = 2', text, count=1)
-          text, n_name = re.subn(r'versionName\s*=?\s*"[^"]*"', 'versionName = "1.0.1"', text, count=1)
-          if n_code == 0 or n_name == 0:
-              text = text.replace('defaultConfig {', 'defaultConfig {\n        versionCode = 2\n        versionName = "1.0.1"', 1)
-          open(path, 'w').write(text)
-          final = open(path).read()
-          assert 'versionCode = 2' in final, 'versionCode patch failed'
-          assert 'versionName = "1.0.1"' in final, 'versionName patch failed'
-          print('version patch ok')
-          PYEOF
-          if [ "$?" -ne 0 ]; then
-            echo "::error title=version patch failed::could not set versionCode 2 / versionName 1.0.1"
-            exit 1
-          fi
+          scripts/android-patch-project.sh "$gradle_root" nobar 1.0.2 3
+          grep -q 'System.loadLibrary("main")' apps/nana-app/android/src/main/java/com/nanaimut/bgt/NanaNative.kt || { echo "::error title=native lib name::NanaNative must load libmain.so (loadLibrary main)"; exit 1; }
           rm -rf "$gradle_root/app/build/outputs/apk"
           code=1
           for attempt in 1 2 3; do
@@ -215,7 +199,7 @@ jobs:
           fi
           mkdir -p dist
           cp "$apk_path" dist/nana-imut-unsigned.apk
-          NANA_EXPECTED_VERSION_NAME=1.0.1 NANA_EXPECTED_VERSION_CODE=2 scripts/android-static-check.sh dist/nana-imut-unsigned.apk com.nanaimut.bgt apps/nana-app/google-services.json
+          NANA_EXPECTED_VERSION_NAME=1.0.2 NANA_EXPECTED_VERSION_CODE=3 NANA_REQUIRE_GOOGLE_APP_ID=1 NANA_REQUIRED_CLASSES="dev/dioxus/main/MainActivity com/nanaimut/bgt/NanaMessagingService com/nanaimut/bgt/NanaNative" scripts/android-static-check.sh dist/nana-imut-unsigned.apk com.nanaimut.bgt apps/nana-app/google-services.json
           aapt dump xmltree dist/nana-imut-unsigned.apk AndroidManifest.xml | grep -q "NanaMessagingService" || { echo "::error title=fcm bridge missing::NanaMessagingService not in manifest"; exit 1; }
       - uses: actions/upload-artifact@v4
         if: steps.app.outputs.present == 'true'
@@ -341,6 +325,7 @@ jobs:
               cp "$main_so" "$gradle_root/app/src/main/jniLibs/arm64-v8a/libmain.so"
             fi
           fi
+          scripts/android-patch-project.sh "$gradle_root" host 1.0.1 2
           code=1
           for attempt in 1 2 3; do
             (cd "$gradle_root" && ./gradlew assembleRelease --console=plain) > gradle-build.log 2>&1
@@ -374,7 +359,7 @@ jobs:
           python3 -c "import subprocess; out=subprocess.run(['unzip','-l','dist/nana-host-unsigned.apk'],capture_output=True,text=True).stdout; libs=[l for l in out.splitlines() if 'lib/' in l]; print('::notice title=host apk libs::' + '%0A'.join(libs))"
           unzip -l dist/nana-host-unsigned.apk | grep -q "lib/arm64-v8a/libcloudflared.so" || { echo "::error title=libcloudflared missing::libcloudflared.so missing from host apk"; exit 1; }
           unzip -l dist/nana-host-unsigned.apk | grep -q "lib/arm64-v8a/libmain.so" || { echo "::error title=libmain missing::libmain.so missing from host apk"; exit 1; }
-          NANA_REQUIRED_PERMISSIONS="INTERNET POST_NOTIFICATIONS WAKE_LOCK FOREGROUND_SERVICE FOREGROUND_SERVICE_DATA_SYNC REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" scripts/android-static-check.sh dist/nana-host-unsigned.apk com.nanaimut.host
+          NANA_EXPECTED_VERSION_NAME=1.0.1 NANA_EXPECTED_VERSION_CODE=2 NANA_REQUIRED_PERMISSIONS="INTERNET POST_NOTIFICATIONS WAKE_LOCK FOREGROUND_SERVICE FOREGROUND_SERVICE_DATA_SYNC REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" scripts/android-static-check.sh dist/nana-host-unsigned.apk com.nanaimut.host
       - uses: actions/upload-artifact@v4
         if: steps.hostapp.outputs.present == 'true'
         with:
@@ -538,3 +523,201 @@ jobs:
           tag="${GITHUB_REF#refs/tags/}"
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$tag" --repo "$GITHUB_REPOSITORY" --prerelease --title "Nana Imut $tag" --notes "Unsigned APKs for local signing. Signed APKs replace these assets after verification."
           gh release upload "$tag" dist/libcloudflared.so --repo "$GITHUB_REPOSITORY" --clobber
+  android-smoke:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin https://github.com/${{ github.repository }}.git
+          for attempt in 1 2 3; do
+            git fetch --depth=1 origin ${{ github.sha }} && break
+            sleep 5
+          done
+          git checkout FETCH_HEAD
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "platforms;android-36" "build-tools;35.0.0" "ndk;27.2.12479018"
+          mkdir -p "$HOME/.gradle/init.d"
+          echo "android.suppressUnsupportedCompileSdk=36" >> "$HOME/.gradle/gradle.properties"
+          cat > "$HOME/.gradle/init.d/nana-kotlin.gradle" <<'EOF'
+          gradle.projectsLoaded {
+              gradle.rootProject {
+                  buildscript {
+                      configurations.classpath {
+                          resolutionStrategy {
+                              force 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.2.10'
+                          }
+                      }
+                  }
+              }
+          }
+          allprojects {
+              configurations.all {
+                  resolutionStrategy {
+                      force 'org.jetbrains.kotlin:kotlin-stdlib:2.2.10'
+                  }
+              }
+          }
+          EOF
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - name: Install dioxus-cli 0.7.12
+        shell: bash
+        run: |
+          curl -sSL https://dioxus.dev/install.sh | bash -s -- --version 0.7.12 || cargo install dioxus-cli --version 0.7.12 --locked
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          dx --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: gradle-smoke-${{ hashFiles('apps/nana-app/android/build.gradle.kts') }}
+          restore-keys: |
+            gradle-smoke-
+            gradle-
+      - name: Build x86_64 smoke APKs
+        shell: bash
+        run: |
+          export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
+          export CC_x86_64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang"
+          export CXX_x86_64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang++"
+          export AR_x86_64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
+          set +e
+          (cd apps/nana-app && dx build --platform android --target x86_64-linux-android --verbose) > dx-smoke-app.log 2>&1
+          code=$?
+          tail -40 dx-smoke-app.log
+          if [ "$code" -ne 0 ]; then
+            python3 -c "import sys; data=open('dx-smoke-app.log').read()[-6000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=dx smoke app failed::' + data)"
+            exit "$code"
+          fi
+          app_root="$(dirname "$(find target/dx/nana-app -name gradlew -type f | head -1)")"
+          test -f "$app_root/gradlew" || { echo "::error title=smoke app gradle missing::no gradle project for nana-app"; exit 1; }
+          mkdir -p "$app_root/app/src/main/jniLibs/x86_64"
+          if [ ! -f "$app_root/app/src/main/jniLibs/x86_64/libmain.so" ]; then
+            main_so="$(find target/x86_64-linux-android -name 'libnana_app.so' -type f | head -1)"
+            test -n "$main_so" && cp "$main_so" "$app_root/app/src/main/jniLibs/x86_64/libmain.so"
+          fi
+          test -f "$app_root/app/src/main/jniLibs/x86_64/libmain.so" || { echo "::error title=smoke libmain missing::no x86_64 libmain.so for nana-app"; exit 1; }
+          scripts/android-patch-project.sh "$app_root" nobar 1.0.2 3
+          (cd "$app_root" && ./gradlew assembleDebug --console=plain) > gradle-smoke-app.log 2>&1
+          code=$?
+          tail -40 gradle-smoke-app.log
+          if [ "$code" -ne 0 ]; then
+            python3 -c "import sys; data=open('gradle-smoke-app.log').read()[-6000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=gradle smoke app failed::' + data)"
+            exit "$code"
+          fi
+          mkdir -p dist
+          cp "$(find "$app_root/app/build/outputs/apk/debug" -name '*.apk' -type f | head -1)" dist/nana-imut-smoke.apk
+          NANA_REQUIRED_ABI=x86_64 NANA_EXPECTED_VERSION_NAME=1.0.2 NANA_EXPECTED_VERSION_CODE=3 NANA_REQUIRE_GOOGLE_APP_ID=1 NANA_REQUIRED_CLASSES="dev/dioxus/main/MainActivity com/nanaimut/bgt/NanaMessagingService com/nanaimut/bgt/NanaNative" scripts/android-static-check.sh dist/nana-imut-smoke.apk com.nanaimut.bgt apps/nana-app/google-services.json || exit 1
+          (cd apps/nana-host-app && dx build --platform android --target x86_64-linux-android --verbose) > dx-smoke-host.log 2>&1
+          code=$?
+          tail -40 dx-smoke-host.log
+          if [ "$code" -ne 0 ]; then
+            python3 -c "import sys; data=open('dx-smoke-host.log').read()[-6000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=dx smoke host failed::' + data)"
+            exit "$code"
+          fi
+          host_root="$(dirname "$(find target/dx/nana-host-app -name gradlew -type f | head -1)")"
+          test -f "$host_root/gradlew" || { echo "::error title=smoke host gradle missing::no gradle project for nana-host-app"; exit 1; }
+          mkdir -p "$host_root/app/src/main/jniLibs/x86_64"
+          if [ ! -f "$host_root/app/src/main/jniLibs/x86_64/libmain.so" ]; then
+            main_so="$(find target/x86_64-linux-android -name 'libnana_host_app.so' -type f | head -1)"
+            test -n "$main_so" && cp "$main_so" "$host_root/app/src/main/jniLibs/x86_64/libmain.so"
+          fi
+          test -f "$host_root/app/src/main/jniLibs/x86_64/libmain.so" || { echo "::error title=smoke host libmain missing::no x86_64 libmain.so for nana-host-app"; exit 1; }
+          scripts/android-patch-project.sh "$host_root" host 1.0.1 2
+          (cd "$host_root" && ./gradlew assembleDebug --console=plain) > gradle-smoke-host.log 2>&1
+          code=$?
+          tail -40 gradle-smoke-host.log
+          if [ "$code" -ne 0 ]; then
+            python3 -c "import sys; data=open('gradle-smoke-host.log').read()[-6000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=gradle smoke host failed::' + data)"
+            exit "$code"
+          fi
+          cp "$(find "$host_root/app/build/outputs/apk/debug" -name '*.apk' -type f | head -1)" dist/nana-host-smoke.apk
+          NANA_REQUIRED_ABI=x86_64 NANA_EXPECTED_VERSION_NAME=1.0.1 NANA_EXPECTED_VERSION_CODE=2 NANA_REQUIRED_PERMISSIONS="INTERNET POST_NOTIFICATIONS WAKE_LOCK FOREGROUND_SERVICE FOREGROUND_SERVICE_DATA_SYNC REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" scripts/android-static-check.sh dist/nana-host-smoke.apk com.nanaimut.host || exit 1
+          ls -lh dist/
+      - name: Enable KVM
+        shell: bash
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Emulator launch smoke test
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            adb install -r dist/nana-imut-smoke.apk
+            adb logcat -c
+            adb shell am start -n com.nanaimut.bgt/dev.dioxus.main.MainActivity
+            sleep 25
+            adb shell pidof com.nanaimut.bgt > nobar-pid.txt || { echo "nobar process not alive after launch"; adb logcat -d > logcat-nobar.txt; exit 1; }
+            adb shell dumpsys activity activities > activities-nobar.txt
+            grep -q "com.nanaimut.bgt" activities-nobar.txt || { echo "nobar activity not in dumpsys"; exit 1; }
+            adb logcat -d > logcat-nobar.txt
+            python3 -c "
+            import sys
+            lines = open('logcat-nobar.txt', errors='replace').read().splitlines()
+            for i, line in enumerate(lines):
+                if 'FATAL EXCEPTION' in line:
+                    window = lines[i:i+12]
+                    if any('com.nanaimut.bgt' in entry for entry in window):
+                        print('nobar FATAL EXCEPTION found:')
+                        print('\n'.join(window))
+                        sys.exit(1)
+            print('nobar logcat clean')
+            "
+            adb shell screencap -p /sdcard/nobar-smoke.png
+            adb pull /sdcard/nobar-smoke.png nobar-smoke.png
+            adb install -r dist/nana-host-smoke.apk
+            adb logcat -c
+            adb shell am start -n com.nanaimut.host/dev.dioxus.main.MainActivity
+            sleep 20
+            adb shell pidof com.nanaimut.host > host-pid.txt || { echo "host process not alive after launch"; adb logcat -d > logcat-host.txt; exit 1; }
+            adb shell dumpsys activity activities > activities-host.txt
+            grep -q "com.nanaimut.host" activities-host.txt || { echo "host activity not in dumpsys"; exit 1; }
+            adb logcat -d > logcat-host.txt
+            python3 -c "
+            import sys
+            lines = open('logcat-host.txt', errors='replace').read().splitlines()
+            for i, line in enumerate(lines):
+                if 'FATAL EXCEPTION' in line:
+                    window = lines[i:i+12]
+                    if any('com.nanaimut.host' in entry for entry in window):
+                        print('host FATAL EXCEPTION found:')
+                        print('\n'.join(window))
+                        sys.exit(1)
+            print('host logcat clean')
+            "
+            adb shell screencap -p /sdcard/host-smoke.png
+            adb pull /sdcard/host-smoke.png host-smoke.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-smoke-evidence
+          path: |
+            nobar-smoke.png
+            host-smoke.png
+            logcat-nobar.txt
+            logcat-host.txt
+            activities-nobar.txt
+            activities-host.txt
+          if-no-files-found: ignore

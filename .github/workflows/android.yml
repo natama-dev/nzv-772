@@ -115,24 +115,8 @@ jobs:
             echo "::error title=arm64 libmain missing::no arm64-v8a libmain.so after dx build"
             exit 1
           fi
-          python3 - "$gradle_root/app/build.gradle.kts" <<'PYEOF'
-          import re, sys
-          path = sys.argv[1]
-          text = open(path).read()
-          text, n_code = re.subn(r'versionCode\s*=?\s*\d+', 'versionCode = 2', text, count=1)
-          text, n_name = re.subn(r'versionName\s*=?\s*"[^"]*"', 'versionName = "1.0.1"', text, count=1)
-          if n_code == 0 or n_name == 0:
-              text = text.replace('defaultConfig {', 'defaultConfig {\n        versionCode = 2\n        versionName = "1.0.1"', 1)
-          open(path, 'w').write(text)
-          final = open(path).read()
-          assert 'versionCode = 2' in final, 'versionCode patch failed'
-          assert 'versionName = "1.0.1"' in final, 'versionName patch failed'
-          print('version patch ok')
-          PYEOF
-          if [ "$?" -ne 0 ]; then
-            echo "::error title=version patch failed::could not set versionCode 2 / versionName 1.0.1"
-            exit 1
-          fi
+          scripts/android-patch-project.sh "$gradle_root" nobar 1.0.2 3
+          grep -q 'System.loadLibrary("main")' apps/nana-app/android/src/main/java/com/nanaimut/bgt/NanaNative.kt || { echo "::error title=native lib name::NanaNative must load libmain.so (loadLibrary main)"; exit 1; }
           rm -rf "$gradle_root/app/build/outputs/apk"
           code=1
           for attempt in 1 2 3; do
@@ -163,7 +147,7 @@ jobs:
         shell: bash
         run: |
           export AAPT="$ANDROID_HOME/build-tools/35.0.0/aapt"
-          NANA_EXPECTED_VERSION_NAME=1.0.1 NANA_EXPECTED_VERSION_CODE=2 bash scripts/android-static-check.sh "${{ steps.apk.outputs.path }}" com.nanaimut.bgt apps/nana-app/google-services.json
+          NANA_EXPECTED_VERSION_NAME=1.0.2 NANA_EXPECTED_VERSION_CODE=3 NANA_REQUIRE_GOOGLE_APP_ID=1 NANA_REQUIRED_CLASSES="dev/dioxus/main/MainActivity com/nanaimut/bgt/NanaMessagingService com/nanaimut/bgt/NanaNative" bash scripts/android-static-check.sh "${{ steps.apk.outputs.path }}" com.nanaimut.bgt apps/nana-app/google-services.json
           "$AAPT" dump xmltree "${{ steps.apk.outputs.path }}" AndroidManifest.xml | grep -q "NanaMessagingService" || { echo "::error title=fcm bridge missing::NanaMessagingService not in manifest"; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
