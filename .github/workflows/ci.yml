@@ -137,7 +137,7 @@ jobs:
           restore-keys: |
             gradle-app-
             gradle-
-      - name: Bundle unsigned APK
+      - name: Build unsigned APK
         if: steps.app.outputs.present == 'true'
         shell: bash
         run: |
@@ -147,32 +147,76 @@ jobs:
           export AR_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
           set +e
+          (cd apps/nana-app && dx build --platform android --release --target aarch64-linux-android --verbose) > dx-build.log 2>&1
+          code=$?
+          tail -60 dx-build.log
+          if [ "$code" -ne 0 ]; then
+            python3 -c "import sys; data=open('dx-build.log').read()[-6000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=dx build app failed::' + data)"
+            exit "$code"
+          fi
+          gradle_root="$(dirname "$(find target/dx -name gradlew -type f | head -1)")"
+          if [ -z "$gradle_root" ] || [ ! -f "$gradle_root/gradlew" ]; then
+            echo "::error title=app gradle project missing::dx build produced no gradle project under target/dx"
+            exit 1
+          fi
+          echo "gradle_root=$gradle_root"
+          mkdir -p "$gradle_root/app/src/main/jniLibs/arm64-v8a"
+          if [ ! -f "$gradle_root/app/src/main/jniLibs/arm64-v8a/libmain.so" ]; then
+            main_so="$(find target/aarch64-linux-android -name 'libnana_app.so' -type f | head -1)"
+            if [ -n "$main_so" ]; then
+              cp "$main_so" "$gradle_root/app/src/main/jniLibs/arm64-v8a/libmain.so"
+            fi
+          fi
+          if [ ! -f "$gradle_root/app/src/main/jniLibs/arm64-v8a/libmain.so" ]; then
+            echo "::error title=arm64 libmain missing::no arm64-v8a libmain.so after dx build"
+            exit 1
+          fi
+          python3 - "$gradle_root/app/build.gradle.kts" <<'PYEOF'
+          import re, sys
+          path = sys.argv[1]
+          text = open(path).read()
+          text, n_code = re.subn(r'versionCode\s*=?\s*\d+', 'versionCode = 2', text, count=1)
+          text, n_name = re.subn(r'versionName\s*=?\s*"[^"]*"', 'versionName = "1.0.1"', text, count=1)
+          if n_code == 0 or n_name == 0:
+              text = text.replace('defaultConfig {', 'defaultConfig {\n        versionCode = 2\n        versionName = "1.0.1"', 1)
+          open(path, 'w').write(text)
+          final = open(path).read()
+          assert 'versionCode = 2' in final, 'versionCode patch failed'
+          assert 'versionName = "1.0.1"' in final, 'versionName patch failed'
+          print('version patch ok')
+          PYEOF
+          if [ "$?" -ne 0 ]; then
+            echo "::error title=version patch failed::could not set versionCode 2 / versionName 1.0.1"
+            exit 1
+          fi
+          rm -rf "$gradle_root/app/build/outputs/apk"
           code=1
           for attempt in 1 2 3; do
-            (cd apps/nana-app && dx bundle --platform android --release --verbose) > dx-bundle.log 2>&1
+            (cd "$gradle_root" && ./gradlew assembleRelease --console=plain) > gradle-build.log 2>&1
             code=$?
             if [ "$code" -eq 0 ]; then
               break
             fi
-            if ! grep -q "429" dx-bundle.log; then
+            if ! grep -q "429" gradle-build.log; then
               break
             fi
             echo "Maven rate limit hit on attempt $attempt; retrying after pause"
             sleep 90
           done
-          tail -80 dx-bundle.log
+          tail -80 gradle-build.log
           if [ "$code" -ne 0 ]; then
-            python3 -c "import sys; data=open('dx-bundle.log').read()[-6000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=dx bundle app failed::' + data)"
+            python3 -c "import sys; data=open('gradle-build.log').read()[-6000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=gradle app assemble failed::' + data)"
             exit "$code"
           fi
-          apk_path="$(find target/dx -name '*.apk' -type f | head -1)"
+          apk_path="$(find "$gradle_root/app/build/outputs/apk/release" -name '*.apk' -type f | head -1)"
           if [ -z "$apk_path" ]; then
-            echo "::error title=app apk missing::dx bundle produced no apk"
+            echo "::error title=app apk missing::gradle produced no apk"
             exit 1
           fi
           mkdir -p dist
           cp "$apk_path" dist/nana-imut-unsigned.apk
-          scripts/android-static-check.sh dist/nana-imut-unsigned.apk com.nanaimut.bgt apps/nana-app/google-services.json
+          NANA_EXPECTED_VERSION_NAME=1.0.1 NANA_EXPECTED_VERSION_CODE=2 scripts/android-static-check.sh dist/nana-imut-unsigned.apk com.nanaimut.bgt apps/nana-app/google-services.json
+          aapt dump xmltree dist/nana-imut-unsigned.apk AndroidManifest.xml | grep -q "NanaMessagingService" || { echo "::error title=fcm bridge missing::NanaMessagingService not in manifest"; exit 1; }
       - uses: actions/upload-artifact@v4
         if: steps.app.outputs.present == 'true'
         with:
