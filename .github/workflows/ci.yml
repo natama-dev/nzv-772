@@ -687,19 +687,7 @@ jobs:
             adb shell dumpsys activity activities > activities-nobar.txt
             grep -q "com.nanaimut.bgt" activities-nobar.txt || { echo "nobar activity not in dumpsys"; python3 -c "data=open('activities-nobar.txt',errors='replace').read()[-4000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=nobar dumpsys::' + data)"; exit 1; }
             adb logcat -d > logcat-nobar.txt
-            python3 -c "
-            import sys
-            lines = open('logcat-nobar.txt', errors='replace').read().splitlines()
-            for i, line in enumerate(lines):
-                if 'FATAL EXCEPTION' in line:
-                    window = lines[i:i+12]
-                    if any('com.nanaimut.bgt' in entry for entry in window):
-                        print('nobar FATAL EXCEPTION found:')
-                        print('\n'.join(window))
-                        print('::error title=nobar fatal::' + '\n'.join(window).replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'))
-                        sys.exit(1)
-            print('nobar logcat clean')
-            "
+            python3 -c "import sys; ls=open('logcat-nobar.txt',errors='replace').read().splitlines(); w=[ls[i:i+12] for i,l in enumerate(ls) if 'FATAL EXCEPTION' in l]; bad=[x for x in w if any('com.nanaimut.bgt' in e for e in x)]; print('::error title=nobar fatal::' + chr(10).join(bad[0]).replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A')) if bad else print('nobar logcat clean'); sys.exit(1 if bad else 0)"
             echo "::notice title=smoke phase::nobar alive, screenshot"
             adb shell screencap -p /sdcard/nobar-smoke.png || { echo "::error title=nobar screencap failed::screencap nobar failed"; exit 1; }
             adb pull /sdcard/nobar-smoke.png nobar-smoke.png || { echo "::error title=nobar pull failed::pull nobar screenshot failed"; exit 1; }
@@ -713,19 +701,7 @@ jobs:
             adb shell dumpsys activity activities > activities-host.txt
             grep -q "com.nanaimut.host" activities-host.txt || { echo "host activity not in dumpsys"; python3 -c "data=open('activities-host.txt',errors='replace').read()[-4000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=host dumpsys::' + data)"; exit 1; }
             adb logcat -d > logcat-host.txt
-            python3 -c "
-            import sys
-            lines = open('logcat-host.txt', errors='replace').read().splitlines()
-            for i, line in enumerate(lines):
-                if 'FATAL EXCEPTION' in line:
-                    window = lines[i:i+12]
-                    if any('com.nanaimut.host' in entry for entry in window):
-                        print('host FATAL EXCEPTION found:')
-                        print('\n'.join(window))
-                        print('::error title=host fatal::' + '\n'.join(window).replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'))
-                        sys.exit(1)
-            print('host logcat clean')
-            "
+            python3 -c "import sys; ls=open('logcat-host.txt',errors='replace').read().splitlines(); w=[ls[i:i+12] for i,l in enumerate(ls) if 'FATAL EXCEPTION' in l]; bad=[x for x in w if any('com.nanaimut.host' in e for e in x)]; print('::error title=host fatal::' + chr(10).join(bad[0]).replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A')) if bad else print('host logcat clean'); sys.exit(1 if bad else 0)"
             echo "::notice title=smoke phase::host alive, screenshot"
             adb shell screencap -p /sdcard/host-smoke.png || { echo "::error title=host screencap failed::screencap host failed"; exit 1; }
             adb pull /sdcard/host-smoke.png host-smoke.png || { echo "::error title=host pull failed::pull host screenshot failed"; exit 1; }
