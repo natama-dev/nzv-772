@@ -119,6 +119,36 @@ for class_name in $required_classes; do
     grep -q "'L$class_name;'" "$work_dir/dex-classes.txt" || fail "required class L$class_name; missing from dex"
 done
 
+"$aapt_bin" dump xmltree "$apk_path" AndroidManifest.xml > "$work_dir/manifest-tree.txt" 2>/dev/null || fail "aapt dump xmltree failed"
+python3 - "$work_dir/manifest-tree.txt" "$work_dir/dex-classes.txt" <<'PYEOF' || fail "manifest component class missing from dex"
+import re
+import sys
+
+tree = open(sys.argv[1], errors="replace").read().splitlines()
+dex = open(sys.argv[2], errors="replace").read()
+components = {"activity", "activity-alias", "service", "provider", "receiver"}
+current = None
+missing = []
+for line in tree:
+    element = re.match(r"\s*E: (\S+)", line)
+    if element:
+        current = element.group(1)
+        continue
+    attr = re.search(r'A: android:name\([^)]*\)="([^"]+)"', line)
+    if attr and current in components:
+        name = attr.group(1)
+        if "." not in name:
+            continue
+        descriptor = "'L" + name.replace(".", "/") + ";'"
+        if descriptor not in dex:
+            missing.append(name)
+        current = None
+if missing:
+    print("manifest components missing from dex: " + ", ".join(missing))
+    sys.exit(1)
+print("manifest components ok")
+PYEOF
+
 if test "${NANA_REQUIRE_JNI_ONLOAD:-0}" = "1"; then
     if command -v readelf >/dev/null 2>&1; then
         readelf -Ws "$work_dir/libmain.so" 2>/dev/null | grep -q ' JNI_OnLoad$' || fail "libmain.so does not export JNI_OnLoad"

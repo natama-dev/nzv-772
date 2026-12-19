@@ -25,18 +25,18 @@
             android:resizeableActivity="true" />
 
         <activity
-            android:name=".NanaPhotoActivity"
+            android:name="com.nanaimut.bgt.NanaPhotoActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <provider
-            android:name=".NanaInitProvider"
+            android:name="com.nanaimut.bgt.NanaInitProvider"
             android:authorities="${applicationId}.nana-init"
             android:exported="false"
             android:initOrder="100" />
 
         <service
-            android:name=".NanaPlaybackService"
+            android:name="com.nanaimut.bgt.NanaPlaybackService"
             android:exported="true"
             android:foregroundServiceType="mediaPlayback">
             <intent-filter>
@@ -45,7 +45,7 @@
         </service>
 
         <service
-            android:name=".NanaMessagingService"
+            android:name="com.nanaimut.bgt.NanaMessagingService"
             android:exported="false">
             <intent-filter>
                 <action android:name="com.google.firebase.MESSAGING_EVENT" />
