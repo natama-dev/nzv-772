@@ -7,10 +7,6 @@ object NanaNative {
         try {
             System.loadLibrary("main")
         } catch (ignored: UnsatisfiedLinkError) {
-            try {
-                System.loadLibrary("nana_app")
-            } catch (ignoredAgain: UnsatisfiedLinkError) {
-            }
         }
     }
 

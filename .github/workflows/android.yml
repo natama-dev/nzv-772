@@ -147,7 +147,12 @@ jobs:
         shell: bash
         run: |
           export AAPT="$ANDROID_HOME/build-tools/35.0.0/aapt"
-          NANA_EXPECTED_VERSION_NAME=1.0.2 NANA_EXPECTED_VERSION_CODE=3 NANA_REQUIRE_GOOGLE_APP_ID=1 NANA_REQUIRED_CLASSES="dev/dioxus/main/MainActivity com/nanaimut/bgt/NanaMessagingService com/nanaimut/bgt/NanaNative" bash scripts/android-static-check.sh "${{ steps.apk.outputs.path }}" com.nanaimut.bgt apps/nana-app/google-services.json
+          if ! NANA_EXPECTED_VERSION_NAME=1.0.2 NANA_EXPECTED_VERSION_CODE=3 NANA_REQUIRE_GOOGLE_APP_ID=1 NANA_REQUIRED_CLASSES="dev/dioxus/main/MainActivity com/nanaimut/bgt/NanaMessagingService com/nanaimut/bgt/NanaNative" bash scripts/android-static-check.sh "${{ steps.apk.outputs.path }}" com.nanaimut.bgt apps/nana-app/google-services.json > static-check.log 2>&1; then
+            cat static-check.log
+            python3 -c "import sys; data=open('static-check.log').read()[-4000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=nobar static check failed::' + data)"
+            exit 1
+          fi
+          cat static-check.log
           "$AAPT" dump xmltree "${{ steps.apk.outputs.path }}" AndroidManifest.xml | grep -q "NanaMessagingService" || { echo "::error title=fcm bridge missing::NanaMessagingService not in manifest"; exit 1; }
       - uses: actions/upload-artifact@v4
         with:

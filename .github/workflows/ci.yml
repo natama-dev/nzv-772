@@ -199,7 +199,12 @@ jobs:
           fi
           mkdir -p dist
           cp "$apk_path" dist/nana-imut-unsigned.apk
-          NANA_EXPECTED_VERSION_NAME=1.0.2 NANA_EXPECTED_VERSION_CODE=3 NANA_REQUIRE_GOOGLE_APP_ID=1 NANA_REQUIRED_CLASSES="dev/dioxus/main/MainActivity com/nanaimut/bgt/NanaMessagingService com/nanaimut/bgt/NanaNative" scripts/android-static-check.sh dist/nana-imut-unsigned.apk com.nanaimut.bgt apps/nana-app/google-services.json
+          if ! NANA_EXPECTED_VERSION_NAME=1.0.2 NANA_EXPECTED_VERSION_CODE=3 NANA_REQUIRE_GOOGLE_APP_ID=1 NANA_REQUIRED_CLASSES="dev/dioxus/main/MainActivity com/nanaimut/bgt/NanaMessagingService com/nanaimut/bgt/NanaNative" scripts/android-static-check.sh dist/nana-imut-unsigned.apk com.nanaimut.bgt apps/nana-app/google-services.json > static-check.log 2>&1; then
+            cat static-check.log
+            python3 -c "import sys; data=open('static-check.log').read()[-4000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=nobar static check failed::' + data)"
+            exit 1
+          fi
+          cat static-check.log
           aapt dump xmltree dist/nana-imut-unsigned.apk AndroidManifest.xml | grep -q "NanaMessagingService" || { echo "::error title=fcm bridge missing::NanaMessagingService not in manifest"; exit 1; }
       - uses: actions/upload-artifact@v4
         if: steps.app.outputs.present == 'true'
@@ -359,7 +364,12 @@ jobs:
           python3 -c "import subprocess; out=subprocess.run(['unzip','-l','dist/nana-host-unsigned.apk'],capture_output=True,text=True).stdout; libs=[l for l in out.splitlines() if 'lib/' in l]; print('::notice title=host apk libs::' + '%0A'.join(libs))"
           unzip -l dist/nana-host-unsigned.apk | grep -q "lib/arm64-v8a/libcloudflared.so" || { echo "::error title=libcloudflared missing::libcloudflared.so missing from host apk"; exit 1; }
           unzip -l dist/nana-host-unsigned.apk | grep -q "lib/arm64-v8a/libmain.so" || { echo "::error title=libmain missing::libmain.so missing from host apk"; exit 1; }
-          NANA_EXPECTED_VERSION_NAME=1.0.1 NANA_EXPECTED_VERSION_CODE=2 NANA_REQUIRED_PERMISSIONS="INTERNET POST_NOTIFICATIONS WAKE_LOCK FOREGROUND_SERVICE FOREGROUND_SERVICE_DATA_SYNC REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" scripts/android-static-check.sh dist/nana-host-unsigned.apk com.nanaimut.host
+          if ! NANA_EXPECTED_VERSION_NAME=1.0.1 NANA_EXPECTED_VERSION_CODE=2 NANA_REQUIRED_PERMISSIONS="INTERNET POST_NOTIFICATIONS WAKE_LOCK FOREGROUND_SERVICE FOREGROUND_SERVICE_DATA_SYNC REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" scripts/android-static-check.sh dist/nana-host-unsigned.apk com.nanaimut.host > static-check-host.log 2>&1; then
+            cat static-check-host.log
+            python3 -c "import sys; data=open('static-check-host.log').read()[-4000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=host static check failed::' + data)"
+            exit 1
+          fi
+          cat static-check-host.log
       - uses: actions/upload-artifact@v4
         if: steps.hostapp.outputs.present == 'true'
         with:
@@ -622,7 +632,7 @@ jobs:
           fi
           mkdir -p dist
           cp "$(find "$app_root/app/build/outputs/apk/debug" -name '*.apk' -type f | head -1)" dist/nana-imut-smoke.apk
-          NANA_REQUIRED_ABI=x86_64 NANA_EXPECTED_VERSION_NAME=1.0.2 NANA_EXPECTED_VERSION_CODE=3 NANA_REQUIRE_GOOGLE_APP_ID=1 NANA_REQUIRED_CLASSES="dev/dioxus/main/MainActivity com/nanaimut/bgt/NanaMessagingService com/nanaimut/bgt/NanaNative" scripts/android-static-check.sh dist/nana-imut-smoke.apk com.nanaimut.bgt apps/nana-app/google-services.json || exit 1
+          NANA_REQUIRED_ABI=x86_64 NANA_EXPECTED_VERSION_NAME=1.0.2 NANA_EXPECTED_VERSION_CODE=3 NANA_REQUIRE_GOOGLE_APP_ID=1 NANA_REQUIRED_CLASSES="dev/dioxus/main/MainActivity com/nanaimut/bgt/NanaMessagingService com/nanaimut/bgt/NanaNative" scripts/android-static-check.sh dist/nana-imut-smoke.apk com.nanaimut.bgt apps/nana-app/google-services.json > static-smoke-app.log 2>&1 || { cat static-smoke-app.log; python3 -c "import sys; data=open('static-smoke-app.log').read()[-4000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=smoke nobar static check failed::' + data)"; exit 1; }
           (cd apps/nana-host-app && dx build --platform android --target x86_64-linux-android --verbose) > dx-smoke-host.log 2>&1
           code=$?
           tail -40 dx-smoke-host.log
@@ -647,7 +657,7 @@ jobs:
             exit "$code"
           fi
           cp "$(find "$host_root/app/build/outputs/apk/debug" -name '*.apk' -type f | head -1)" dist/nana-host-smoke.apk
-          NANA_REQUIRED_ABI=x86_64 NANA_EXPECTED_VERSION_NAME=1.0.1 NANA_EXPECTED_VERSION_CODE=2 NANA_REQUIRED_PERMISSIONS="INTERNET POST_NOTIFICATIONS WAKE_LOCK FOREGROUND_SERVICE FOREGROUND_SERVICE_DATA_SYNC REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" scripts/android-static-check.sh dist/nana-host-smoke.apk com.nanaimut.host || exit 1
+          NANA_REQUIRED_ABI=x86_64 NANA_EXPECTED_VERSION_NAME=1.0.1 NANA_EXPECTED_VERSION_CODE=2 NANA_REQUIRED_PERMISSIONS="INTERNET POST_NOTIFICATIONS WAKE_LOCK FOREGROUND_SERVICE FOREGROUND_SERVICE_DATA_SYNC REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" scripts/android-static-check.sh dist/nana-host-smoke.apk com.nanaimut.host > static-smoke-host.log 2>&1 || { cat static-smoke-host.log; python3 -c "import sys; data=open('static-smoke-host.log').read()[-4000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=smoke host static check failed::' + data)"; exit 1; }
           ls -lh dist/
       - name: Enable KVM
         shell: bash
