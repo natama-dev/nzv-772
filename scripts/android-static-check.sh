@@ -56,17 +56,39 @@ if test -n "$google_services"; then
     test "$services_project" = "nana-imut-37a2b" || fail "google-services project $services_project != nana-imut-37a2b"
 fi
 
-resources_dump="$("$aapt2_bin" dump resources "$apk_path")"
-printf '%s\n' "$resources_dump" | grep -A1 'drawable/ic_launcher_foreground$' | grep -q '\.png' || fail "ic_launcher_foreground is not a PNG (stock template vector shipped?)"
-printf '%s\n' "$resources_dump" | grep -A1 'drawable/ic_launcher_background$' | grep -q '\.png' || fail "ic_launcher_background is not a PNG (stock template vector shipped?)"
-printf '%s\n' "$resources_dump" | grep -A6 'mipmap/ic_launcher$' | grep -q '\.png' || fail "mipmap/ic_launcher has no PNG density entry"
-printf '%s\n' "$resources_dump" | grep -A8 'mipmap/ic_launcher$' | grep -q '(anydpi' || fail "mipmap/ic_launcher has no anydpi adaptive entry"
-if test "${NANA_REQUIRE_GOOGLE_APP_ID:-0}" = "1"; then
-    printf '%s\n' "$resources_dump" | grep -q 'string/google_app_id' || fail "google_app_id resource missing (google-services plugin not applied)"
-fi
-
 work_dir="$(mktemp -d)"
 trap 'rm -rf "$work_dir"' EXIT
+"$aapt2_bin" dump resources "$apk_path" > "$work_dir/resources.txt"
+python3 - "$work_dir/resources.txt" "${NANA_REQUIRE_GOOGLE_APP_ID:-0}" <<'PYEOF'
+import re, sys
+path, require_google = sys.argv[1], sys.argv[2] == "1"
+entries = {}
+current = None
+for line in open(path, errors="replace"):
+    match = re.match(r"\s*resource 0x[0-9a-fA-F]+ (\S+)\s*$", line)
+    if match:
+        current = match.group(1)
+        entries.setdefault(current, [])
+        continue
+    file_match = re.match(r"\s*\(([^)]*)\) \(file\) (\S+)", line)
+    if file_match and current:
+        entries[current].append((file_match.group(1), file_match.group(2)))
+def fail(message):
+    print(f"static check failed: {message}", file=sys.stderr)
+    sys.exit(1)
+for name in ("drawable/ic_launcher_foreground", "drawable/ic_launcher_background"):
+    files = [path for _, path in entries.get(name, [])]
+    if not any(path.endswith(".png") for path in files):
+        fail(f"{name} is not a PNG (stock template vector shipped?) files={files}")
+launcher = entries.get("mipmap/ic_launcher", [])
+if not any(path.endswith(".png") for _, path in launcher):
+    fail(f"mipmap/ic_launcher has no PNG density entry files={launcher}")
+if not any(config.startswith("anydpi") for config, _ in launcher):
+    fail(f"mipmap/ic_launcher has no anydpi adaptive entry files={launcher}")
+if require_google and "string/google_app_id" not in entries:
+    fail("google_app_id resource missing (google-services plugin not applied)")
+print("resource assertions ok")
+PYEOF
 python3 - "$apk_path" "$required_abi" "$work_dir" <<'PYEOF'
 import sys, zipfile
 apk_path, abi, work_dir = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -89,13 +111,12 @@ print("dex extract ok")
 PYEOF
 
 required_classes="${NANA_REQUIRED_CLASSES:-dev/dioxus/main/MainActivity}"
-dex_classes=""
+: > "$work_dir/dex-classes.txt"
 for dex_file in "$work_dir"/classes*.dex; do
-    dex_classes="$dex_classes
-$("$dexdump_bin" "$dex_file" 2>/dev/null | grep 'Class descriptor' || true)"
+    "$dexdump_bin" "$dex_file" 2>/dev/null | grep 'Class descriptor' >> "$work_dir/dex-classes.txt" || true
 done
 for class_name in $required_classes; do
-    printf '%s\n' "$dex_classes" | grep -q "'L$class_name;'" || fail "required class L$class_name; missing from dex"
+    grep -q "'L$class_name;'" "$work_dir/dex-classes.txt" || fail "required class L$class_name; missing from dex"
 done
 
 if command -v readelf >/dev/null 2>&1; then
