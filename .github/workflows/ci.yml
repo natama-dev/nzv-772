@@ -199,7 +199,7 @@ jobs:
           fi
           mkdir -p dist
           cp "$apk_path" dist/nana-imut-unsigned.apk
-          if ! NANA_EXPECTED_VERSION_NAME=1.0.2 NANA_EXPECTED_VERSION_CODE=3 NANA_REQUIRE_GOOGLE_APP_ID=1 NANA_REQUIRED_CLASSES="dev/dioxus/main/MainActivity com/nanaimut/bgt/NanaMessagingService com/nanaimut/bgt/NanaNative" scripts/android-static-check.sh dist/nana-imut-unsigned.apk com.nanaimut.bgt apps/nana-app/google-services.json > static-check.log 2>&1; then
+          if ! NANA_EXPECTED_VERSION_NAME=1.0.2 NANA_EXPECTED_VERSION_CODE=3 NANA_REQUIRE_GOOGLE_APP_ID=1 NANA_REQUIRE_JNI_ONLOAD=1 NANA_REQUIRED_CLASSES="dev/dioxus/main/MainActivity com/nanaimut/bgt/NanaMessagingService com/nanaimut/bgt/NanaNative" scripts/android-static-check.sh dist/nana-imut-unsigned.apk com.nanaimut.bgt apps/nana-app/google-services.json > static-check.log 2>&1; then
             cat static-check.log
             python3 -c "import sys; data=open('static-check.log').read()[-4000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=nobar static check failed::' + data)"
             exit 1
@@ -633,7 +633,7 @@ jobs:
           fi
           mkdir -p dist
           cp "$(find "$app_root/app/build/outputs/apk/debug" -name '*.apk' -type f | head -1)" dist/nana-imut-smoke.apk
-          NANA_REQUIRED_ABI=x86_64 NANA_EXPECTED_VERSION_NAME=1.0.2 NANA_EXPECTED_VERSION_CODE=3 NANA_REQUIRE_GOOGLE_APP_ID=1 NANA_REQUIRED_CLASSES="dev/dioxus/main/MainActivity com/nanaimut/bgt/NanaMessagingService com/nanaimut/bgt/NanaNative" scripts/android-static-check.sh dist/nana-imut-smoke.apk com.nanaimut.bgt apps/nana-app/google-services.json > static-smoke-app.log 2>&1 || { cat static-smoke-app.log; python3 -c "import sys; data=open('static-smoke-app.log').read()[-4000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=smoke nobar static check failed::' + data)"; exit 1; }
+          NANA_REQUIRED_ABI=x86_64 NANA_EXPECTED_VERSION_NAME=1.0.2 NANA_EXPECTED_VERSION_CODE=3 NANA_REQUIRE_GOOGLE_APP_ID=1 NANA_REQUIRE_JNI_ONLOAD=1 NANA_REQUIRED_CLASSES="dev/dioxus/main/MainActivity com/nanaimut/bgt/NanaMessagingService com/nanaimut/bgt/NanaNative" scripts/android-static-check.sh dist/nana-imut-smoke.apk com.nanaimut.bgt apps/nana-app/google-services.json > static-smoke-app.log 2>&1 || { cat static-smoke-app.log; python3 -c "import sys; data=open('static-smoke-app.log').read()[-4000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=smoke nobar static check failed::' + data)"; exit 1; }
           (cd apps/nana-host-app && dx build --platform android --target x86_64-linux-android --verbose) > dx-smoke-host.log 2>&1
           code=$?
           tail -40 dx-smoke-host.log

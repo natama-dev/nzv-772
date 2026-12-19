@@ -119,12 +119,14 @@ for class_name in $required_classes; do
     grep -q "'L$class_name;'" "$work_dir/dex-classes.txt" || fail "required class L$class_name; missing from dex"
 done
 
-if command -v readelf >/dev/null 2>&1; then
-    readelf -Ws "$work_dir/libmain.so" 2>/dev/null | grep -q ' JNI_OnLoad$' || fail "libmain.so does not export JNI_OnLoad"
-elif command -v nm >/dev/null 2>&1; then
-    nm -D "$work_dir/libmain.so" 2>/dev/null | grep -q ' T JNI_OnLoad$' || fail "libmain.so does not export JNI_OnLoad"
-else
-    fail "neither readelf nor nm available for JNI_OnLoad check"
+if test "${NANA_REQUIRE_JNI_ONLOAD:-0}" = "1"; then
+    if command -v readelf >/dev/null 2>&1; then
+        readelf -Ws "$work_dir/libmain.so" 2>/dev/null | grep -q ' JNI_OnLoad$' || fail "libmain.so does not export JNI_OnLoad"
+    elif command -v nm >/dev/null 2>&1; then
+        nm -D "$work_dir/libmain.so" 2>/dev/null | grep -q ' T JNI_OnLoad$' || fail "libmain.so does not export JNI_OnLoad"
+    else
+        fail "neither readelf nor nm available for JNI_OnLoad check"
+    fi
 fi
 
 echo "static check ok: $actual_package versionName=$actual_version_name versionCode=$actual_version_code"

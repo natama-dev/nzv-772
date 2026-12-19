@@ -147,7 +147,7 @@ jobs:
         shell: bash
         run: |
           export AAPT="$ANDROID_HOME/build-tools/35.0.0/aapt"
-          if ! NANA_EXPECTED_VERSION_NAME=1.0.2 NANA_EXPECTED_VERSION_CODE=3 NANA_REQUIRE_GOOGLE_APP_ID=1 NANA_REQUIRED_CLASSES="dev/dioxus/main/MainActivity com/nanaimut/bgt/NanaMessagingService com/nanaimut/bgt/NanaNative" bash scripts/android-static-check.sh "${{ steps.apk.outputs.path }}" com.nanaimut.bgt apps/nana-app/google-services.json > static-check.log 2>&1; then
+          if ! NANA_EXPECTED_VERSION_NAME=1.0.2 NANA_EXPECTED_VERSION_CODE=3 NANA_REQUIRE_GOOGLE_APP_ID=1 NANA_REQUIRE_JNI_ONLOAD=1 NANA_REQUIRED_CLASSES="dev/dioxus/main/MainActivity com/nanaimut/bgt/NanaMessagingService com/nanaimut/bgt/NanaNative" bash scripts/android-static-check.sh "${{ steps.apk.outputs.path }}" com.nanaimut.bgt apps/nana-app/google-services.json > static-check.log 2>&1; then
             cat static-check.log
             python3 -c "import sys; data=open('static-check.log').read()[-4000:].replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'); print('::error title=nobar static check failed::' + data)"
             exit 1
