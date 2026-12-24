@@ -71,6 +71,7 @@ pub struct YoutubeAdapter<P: YoutubePlayer> {
     buffering: bool,
     last_position_ms: i64,
     last_poll_host_ms: i64,
+    last_rate_seek_ms: i64,
 }
 
 impl<P: YoutubePlayer> YoutubeAdapter<P> {
@@ -85,6 +86,7 @@ impl<P: YoutubePlayer> YoutubeAdapter<P> {
             buffering: false,
             last_position_ms: 0,
             last_poll_host_ms: 0,
+            last_rate_seek_ms: i64::MIN / 2,
         }
     }
 
@@ -253,9 +255,12 @@ impl<P: YoutubePlayer> YoutubeAdapter<P> {
             Correction::RateAdjust(rate_milli) => {
                 let chosen = self.nearest_rate(rate_milli);
                 if chosen == self.player.rate_milli() {
-                    if let Some(shared_position) = engine.shared_position(local_now_ms) {
-                        self.player.seek_to(shared_position);
-                        self.last_position_ms = shared_position;
+                    if local_now_ms - self.last_rate_seek_ms >= 10_000 {
+                        if let Some(shared_position) = engine.shared_position(local_now_ms) {
+                            self.last_rate_seek_ms = local_now_ms;
+                            self.player.seek_to(shared_position);
+                            self.last_position_ms = shared_position;
+                        }
                     }
                 } else {
                     self.player.set_rate_milli(chosen);
@@ -336,8 +341,7 @@ impl<P: YoutubePlayer> YoutubeAdapter<P> {
             && self.loaded_item_id.is_some()
         {
             let elapsed = (host_now - self.last_poll_host_ms).max(0);
-            let expected = self.last_position_ms
-                + elapsed * self.player.rate_milli() as i64 / 1000;
+            let expected = self.last_position_ms + elapsed * self.player.rate_milli() as i64 / 1000;
             let actual = self.player.position_ms();
             if (actual - expected).abs() > SEEK_DETECT_THRESHOLD_MS {
                 engine.seek(local_now_ms, actual).await;
@@ -374,6 +378,7 @@ pub struct VirtualPlayer {
     load_error: Option<i32>,
     error_code: Option<i32>,
     pub load_count: u32,
+    pub seek_count: u32,
     pub last_load_start_ms: i64,
     pub last_load_video_id: Option<String>,
 }
@@ -393,6 +398,7 @@ impl VirtualPlayer {
             load_error: None,
             error_code: None,
             load_count: 0,
+            seek_count: 0,
             last_load_start_ms: 0,
             last_load_video_id: None,
         }
@@ -498,6 +504,7 @@ impl YoutubePlayer for VirtualPlayer {
     }
 
     fn seek_to(&mut self, position_ms: i64) {
+        self.seek_count += 1;
         self.position_ms = position_ms.max(0);
         if self.duration_ms > 0 && self.position_ms < self.duration_ms {
             self.ended = false;

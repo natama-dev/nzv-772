@@ -125,6 +125,7 @@ pub fn App() -> Element {
     use_context_provider(|| state);
     let mut toast = use_signal(|| None::<(u64, String, i64)>);
     let mut last_version = use_signal(|| 0u64);
+    let mut last_toast_seq = use_signal(|| 0u64);
     let mut last_session_ended = use_signal(|| 0u64);
     let mut last_pin_cleared = use_signal(|| 0u64);
     let mut last_chat_visible = use_signal(|| false);
@@ -153,8 +154,8 @@ pub fn App() -> Element {
                     last_version.set(version);
                     let snapshot = handle.snapshot();
                     if let Some((seq, text)) = &snapshot.toast {
-                        let current = toast.read().clone();
-                        if current.as_ref().map(|(seen, _, _)| *seen) != Some(*seq) {
+                        if *seq > *last_toast_seq.read() {
+                            last_toast_seq.set(*seq);
                             toast.set(Some((*seq, text.clone(), runtime::now_ms())));
                         }
                     }

@@ -1010,11 +1010,18 @@ async fn adapter_drift_rate_seek_and_fallback() {
     coarse.steps(3_000, 500).await;
     let shared_pos = coarse.b.engine.shared_position(coarse.t).unwrap();
     coarse.b.adapter.player_mut().seek_to(shared_pos + 800);
-    coarse.sync_both();
+    let seeks_before = coarse.b.adapter.player().seek_count;
+    for _ in 0..10 {
+        coarse.sync_both();
+    }
+    assert!(
+        coarse.b.adapter.player().seek_count <= seeks_before + 1,
+        "coarse-rate drift must not seek every tick"
+    );
     let after = coarse.b.adapter.player().position_ms();
     assert!(
         (after - shared_pos).abs() <= 300,
-        "unsupported fine rate must fall back to seek: {} vs {}",
+        "one fallback seek aligns: {} vs {}",
         after,
         shared_pos
     );

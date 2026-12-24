@@ -522,6 +522,9 @@ struct LoopState {
     loop_enabled: bool,
     partner_was_online: bool,
     last_poll_ms: i64,
+    last_publish_ms: i64,
+    last_cache_scan_ms: i64,
+    cache_bytes_cached: u64,
     last_heartbeat_ms: i64,
     last_presence_ms: i64,
     last_clock_ms: i64,
@@ -1903,6 +1906,11 @@ impl LoopState {
 
     fn publish(&mut self) {
         let now = now_ms();
+        self.last_publish_ms = now;
+        if now - self.last_cache_scan_ms >= 30_000 {
+            self.last_cache_scan_ms = now;
+            self.cache_bytes_cached = config::media_cache_bytes(&self.dir);
+        }
         let mut snapshot = Snapshot {
             auth: self.auth.clone(),
             server: self.config.server_host(),
@@ -1912,7 +1920,7 @@ impl LoopState {
             in_pip: self.in_pip,
             paired: self.ctx.is_some(),
             pin_cleared_seq: self.pin_cleared_seq,
-            cache_bytes: config::media_cache_bytes(&self.dir),
+            cache_bytes: self.cache_bytes_cached,
             session_ended_seq: self.session_ended_seq,
             ..Snapshot::default()
         };
@@ -2138,6 +2146,9 @@ async fn run_loop(
         loop_enabled: false,
         partner_was_online: false,
         last_poll_ms: 0,
+        last_publish_ms: 0,
+        last_cache_scan_ms: 0,
+        cache_bytes_cached: 0,
         last_heartbeat_ms: 0,
         last_presence_ms: 0,
         last_clock_ms: 0,
@@ -2199,7 +2210,9 @@ async fn run_loop(
                             }
                         }
                     }
-                    state.publish();
+                    if now - state.last_publish_ms >= 500 {
+                        state.publish();
+                    }
                 } else if matches!(state.auth, AuthState::PairWaiting) && now - state.last_pair_poll_ms >= 3_000 {
                     state.last_pair_poll_ms = now;
                     state.poll_pair_partner().await;
