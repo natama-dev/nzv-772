@@ -1778,7 +1778,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -4173,7 +4173,7 @@ dependencies = [
 
 [[package]]
 name = "nana-app"
-version = "1.0.0"
+version = "1.0.3"
 dependencies = [
  "base64 0.22.1",
  "dioxus",
@@ -4189,7 +4189,7 @@ dependencies = [
 
 [[package]]
 name = "nana-client"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "argon2",
  "chacha20poly1305 0.11.0",
@@ -4203,15 +4203,17 @@ dependencies = [
  "postcard",
  "reqwest",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "webpki-roots",
 ]
 
 [[package]]
 name = "nana-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chacha20poly1305 0.11.0",
  "postcard",
@@ -4221,7 +4223,7 @@ dependencies = [
 
 [[package]]
 name = "nana-host"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "argon2",
  "axum",
@@ -4232,15 +4234,17 @@ dependencies = [
  "reqwest",
  "rsa",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "webpki-roots",
 ]
 
 [[package]]
 name = "nana-host-app"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64 0.22.1",
  "dioxus",
@@ -7511,6 +7515,15 @@ name = "webpki-root-certs"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]

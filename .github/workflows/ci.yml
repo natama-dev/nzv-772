@@ -459,7 +459,7 @@ jobs:
         run: |
           choco install nsis -y --no-progress
           Push-Location packaging/windows
-          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" /DVERSION=1.0.0 /DBUNDLE_DIR=..\..\dist\bundle /DOUTFILE=..\..\dist\NanaHost-Setup.exe nana-host.nsi
+          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" /DVERSION=1.0.1 /DBUNDLE_DIR=..\..\dist\bundle /DOUTFILE=..\..\dist\NanaHost-Setup.exe nana-host.nsi
           Pop-Location
           if (-not (Test-Path dist/NanaHost-Setup.exe)) { throw "installer build produced no setup exe" }
       - uses: actions/upload-artifact@v4

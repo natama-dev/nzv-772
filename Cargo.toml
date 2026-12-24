@@ -5,7 +5,7 @@ members = ["crates/nana-core", "crates/nana-host", "crates/nana-client", "apps/n
 [workspace.package]
 edition = "2021"
 license = "MIT"
-version = "1.0.0"
+version = "1.0.1"
 
 [workspace.dependencies]
 axum = "0.8.9"
@@ -26,3 +26,5 @@ openmls_basic_credential = "0.6.0"
 openmls_traits = "0.6.0"
 chacha20poly1305 = "0.11.0"
 rsa = { version = "0.9", features = ["pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+webpki-roots = "1"

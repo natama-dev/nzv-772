@@ -16,12 +16,12 @@ use nana_core::{
     },
     to_hex, verification_words, HandshakeRequest, HandshakeResponse, KeyPackageResponse,
     KeyPackageUploadRequest, LoginRequest, LoginResponse, MlsAckRequest, MlsInboxResponse,
-    MlsSendRequest, PairRequest, PairResponse, PartnerInfoResponse,
-    PasswordResetCompleteRequest, PinResetCompleteRequest, PresenceResponse, ProfileResponse,
-    ProfileUpdateRequest, ResetCodeResponse, TimeResponse, VerifyRequest, VerifyResponse,
-    PROTOCOL_VERSION, PUBLIC_KEY_LEN,
+    MlsSendRequest, PairRequest, PairResponse, PartnerInfoResponse, PasswordResetCompleteRequest,
+    PinResetCompleteRequest, PresenceResponse, ProfileResponse, ProfileUpdateRequest,
+    ResetCodeResponse, TimeResponse, VerifyRequest, VerifyResponse, PROTOCOL_VERSION,
+    PUBLIC_KEY_LEN,
 };
-use std::fmt;
+use std::{fmt, time::Duration};
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -78,6 +78,34 @@ fn parse_youtube_typed_error(text: &str) -> Option<YoutubeError> {
         "not_found" => Some(YoutubeError::NotFound),
         _ => None,
     }
+}
+
+pub fn tls_config() -> rustls::ClientConfig {
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("tls protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config
+}
+
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .tls_backend_preconfigured(tls_config())
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+pub fn shared_http_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(http_client).clone()
 }
 
 pub struct DeviceKeypair {
@@ -152,7 +180,7 @@ impl NanaClient {
     pub fn new(base_url: &str) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
-            http: reqwest::Client::new(),
+            http: shared_http_client(),
         }
     }
 
@@ -260,18 +288,19 @@ impl NanaClient {
         &self,
         session: &AccountSession,
     ) -> Result<PartnerInfoResponse, ClientError> {
-        let (status, text) = self.get_authed_raw("/account/partner", &session.token).await?;
+        let (status, text) = self
+            .get_authed_raw("/account/partner", &session.token)
+            .await?;
         if status != 200 {
             return Err(ClientError::Rejected);
         }
         serde_json::from_str(&text).map_err(|error| ClientError::Protocol(error.to_string()))
     }
 
-    pub async fn profile(
-        &self,
-        session: &AccountSession,
-    ) -> Result<ProfileResponse, ClientError> {
-        let (status, text) = self.get_authed_raw("/account/profile", &session.token).await?;
+    pub async fn profile(&self, session: &AccountSession) -> Result<ProfileResponse, ClientError> {
+        let (status, text) = self
+            .get_authed_raw("/account/profile", &session.token)
+            .await?;
         if status != 200 {
             return Err(ClientError::Rejected);
         }
@@ -439,11 +468,7 @@ impl NanaClient {
         serde_json::from_str(&text).map_err(|error| ClientError::Protocol(error.to_string()))
     }
 
-    pub async fn mls_ack(
-        &self,
-        session: &AccountSession,
-        ids: &[i64],
-    ) -> Result<(), ClientError> {
+    pub async fn mls_ack(&self, session: &AccountSession, ids: &[i64]) -> Result<(), ClientError> {
         let request = MlsAckRequest { ids: ids.to_vec() };
         let body = serde_json::to_string(&request)
             .map_err(|error| ClientError::Protocol(error.to_string()))?;
@@ -487,6 +512,7 @@ impl NanaClient {
             .post(&url)
             .header("Authorization", format!("Bearer {}", session.token))
             .header("Content-Type", "application/octet-stream")
+            .timeout(Duration::from_secs(180))
             .body(bytes.to_vec())
             .send()
             .await
@@ -507,6 +533,7 @@ impl NanaClient {
             .http
             .get(&url)
             .header("Authorization", format!("Bearer {}", session.token))
+            .timeout(Duration::from_secs(180))
             .send()
             .await
             .map_err(|error| ClientError::Transport(error.to_string()))?;
@@ -554,7 +581,9 @@ impl NanaClient {
         &self,
         session: &AccountSession,
     ) -> Result<LibraryStatusResponse, ClientError> {
-        let (status, text) = self.get_authed_raw("/library/status", &session.token).await?;
+        let (status, text) = self
+            .get_authed_raw("/library/status", &session.token)
+            .await?;
         if status != 200 {
             return Err(ClientError::Rejected);
         }
@@ -806,16 +835,13 @@ impl NanaClient {
         serde_json::from_str(&text).map_err(|error| ClientError::Protocol(error.to_string()))
     }
 
-    pub async fn get_bytes_authed(
-        &self,
-        path: &str,
-        token: &str,
-    ) -> Result<Vec<u8>, ClientError> {
+    pub async fn get_bytes_authed(&self, path: &str, token: &str) -> Result<Vec<u8>, ClientError> {
         let url = format!("{}{}", self.base_url, path);
         let response = self
             .http
             .get(&url)
             .header("Authorization", format!("Bearer {}", token))
+            .timeout(Duration::from_secs(180))
             .send()
             .await
             .map_err(|error| ClientError::Transport(error.to_string()))?;
@@ -908,6 +934,7 @@ impl NanaClient {
             .http
             .get(&url)
             .header("Authorization", format!("Bearer {}", token))
+            .timeout(Duration::from_secs(180))
             .send()
             .await
             .map_err(|error| ClientError::Transport(error.to_string()))?;

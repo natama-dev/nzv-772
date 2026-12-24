@@ -25,15 +25,18 @@ pub fn status_lines(host: &HostStatusSnapshot, runtime: &RuntimeStatus) -> Statu
     let tunnel = match runtime.tunnel {
         TunnelState::Running => STRINGS_DE.tunnel_connected.to_string(),
         TunnelState::NotConfigured => STRINGS_DE.tunnel_not_configured.to_string(),
-        TunnelState::Failed | TunnelState::Exited => STRINGS_DE.tunnel_failed.to_string(),
+        TunnelState::Failed | TunnelState::Exited => match &runtime.tunnel_error {
+            Some(detail) if !detail.is_empty() => {
+                format!("{}: {}", STRINGS_DE.tunnel_failed, detail)
+            }
+            _ => STRINGS_DE.tunnel_failed.to_string(),
+        },
         TunnelState::NotStarted => STRINGS_DE.tunnel_disconnected.to_string(),
     };
     let folder = if host.folder_ok {
         format!(
             "{} · {} {}",
-            STRINGS_DE.folder_ok,
-            host.video_count,
-            STRINGS_DE.library_videos
+            STRINGS_DE.folder_ok, host.video_count, STRINGS_DE.library_videos
         )
     } else {
         STRINGS_DE.folder_missing.to_string()
@@ -56,7 +59,11 @@ pub fn status_lines(host: &HostStatusSnapshot, runtime: &RuntimeStatus) -> Statu
     let updates = if host.update_apps.is_empty() {
         STRINGS_DE.update_none.to_string()
     } else {
-        format!("{}: {}", STRINGS_DE.update_ready, host.update_apps.join(", "))
+        format!(
+            "{}: {}",
+            STRINGS_DE.update_ready,
+            host.update_apps.join(", ")
+        )
     };
     StatusLines {
         server,
@@ -86,7 +93,10 @@ pub fn account_line(summary: &AccountSummary) -> String {
     } else {
         STRINGS_DE.account_offline
     };
-    format!("{} ({}) · {}", summary.display_name, summary.username, presence)
+    format!(
+        "{} ({}) · {}",
+        summary.display_name, summary.username, presence
+    )
 }
 
 pub fn duration_line(duration_ms: Option<i64>) -> String {
@@ -145,6 +155,7 @@ mod tests {
             started_at_ms: Some(0),
             stopped_by_idle: false,
             guard_warning: false,
+            tunnel_error: None,
         }
     }
 

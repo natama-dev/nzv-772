@@ -1,6 +1,6 @@
 [package]
 name = "nana-app"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 license = "MIT"
 description = "Nana Imut private watch-together app"

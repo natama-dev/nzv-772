@@ -2,6 +2,8 @@ use nana_core::{media::LibraryEntry, StatusResponse, MAX_ACCOUNTS, MAX_DEVICES};
 use rusqlite::params;
 use serde::Serialize;
 use std::{
+    collections::VecDeque,
+    io::{BufRead, BufReader},
     net::SocketAddr,
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -87,8 +89,10 @@ impl HostState {
 
     pub fn account_count(&self) -> u64 {
         let db = self.lock_db();
-        db.query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get::<_, i64>(0))
-            .unwrap_or(0) as u64
+        db.query_row("SELECT COUNT(*) FROM accounts", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap_or(0) as u64
     }
 
     pub fn active_device_count(&self) -> u64 {
@@ -237,11 +241,7 @@ impl HostState {
 
     pub fn pending_thumbnail_bytes(&self, source: &std::path::Path) -> Option<Vec<u8>> {
         let ffmpeg = self.config.library.ffmpeg.as_ref()?;
-        let destination = self
-            .config
-            .library
-            .cache_dir
-            .join("pending-thumb.jpg");
+        let destination = self.config.library.cache_dir.join("pending-thumb.jpg");
         if !generate_thumbnail(ffmpeg, source, &destination, None) {
             return None;
         }
@@ -409,7 +409,10 @@ pub fn apply_lid_policy() -> bool {
     }
 }
 
-pub fn ensure_first_run_setup(video_dir: &std::path::Path, data_dir: Option<&std::path::Path>) -> bool {
+pub fn ensure_first_run_setup(
+    video_dir: &std::path::Path,
+    data_dir: Option<&std::path::Path>,
+) -> bool {
     let mut ok = std::fs::create_dir_all(video_dir).is_ok();
     if let Some(data_dir) = data_dir {
         ok = std::fs::create_dir_all(data_dir).is_ok() && ok;
@@ -433,7 +436,11 @@ pub enum StartDecision {
     Refuse,
 }
 
-pub fn classify_probe(status: Option<u16>, nana_header: bool, body_status_ok: bool) -> ProbeOutcome {
+pub fn classify_probe(
+    status: Option<u16>,
+    nana_header: bool,
+    body_status_ok: bool,
+) -> ProbeOutcome {
     match status {
         Some(200) => {
             if nana_header && body_status_ok {
@@ -463,7 +470,9 @@ pub fn start_decision(outcome: ProbeOutcome, override_guard: bool) -> StartDecis
 
 pub async fn probe_one_host(base_url: &str) -> ProbeOutcome {
     let client = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(5))
+        .tls_backend_preconfigured(probe_tls_config())
         .build()
     {
         Ok(client) => client,
@@ -498,6 +507,38 @@ pub async fn probe_one_host_with_client(client: &reqwest::Client, base_url: &str
     classify_probe(Some(status), nana_header, body_status_ok)
 }
 
+pub fn probe_tls_config() -> rustls::ClientConfig {
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("tls protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config
+}
+
+pub fn cloudflared_args() -> [&'static str; 3] {
+    ["tunnel", "--no-autoupdate", "run"]
+}
+
+pub fn sanitize_tunnel_line(line: &str, token: &str) -> String {
+    let cleaned = if token.is_empty() {
+        line.to_string()
+    } else {
+        line.replace(token, "***")
+    };
+    let trimmed = cleaned.trim();
+    let mut out: String = trimmed.chars().take(240).collect();
+    if trimmed.chars().count() > 240 {
+        out.push_str("...");
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TunnelState {
     NotConfigured,
@@ -526,6 +567,7 @@ pub struct RuntimeStatus {
     pub started_at_ms: Option<i64>,
     pub stopped_by_idle: bool,
     pub guard_warning: bool,
+    pub tunnel_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -574,6 +616,7 @@ pub struct HostRuntime {
     stopped_by_idle: Arc<AtomicBool>,
     cloudflared: Arc<Mutex<Option<Child>>>,
     tunnel_failed: Arc<AtomicBool>,
+    tunnel_log: Arc<Mutex<VecDeque<String>>>,
     shutdown: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     inner: Mutex<RuntimeInner>,
 }
@@ -591,6 +634,7 @@ impl HostRuntime {
             stopped_by_idle: Arc::new(AtomicBool::new(false)),
             cloudflared: Arc::new(Mutex::new(None)),
             tunnel_failed: Arc::new(AtomicBool::new(false)),
+            tunnel_log: Arc::new(Mutex::new(VecDeque::new())),
             shutdown: Arc::new(Mutex::new(None)),
             inner: Mutex::new(RuntimeInner {
                 server_task: None,
@@ -632,6 +676,10 @@ impl HostRuntime {
         self.state.note_activity();
         self.stopped_by_idle.store(false, Ordering::Relaxed);
         self.tunnel_failed.store(false, Ordering::Relaxed);
+        self.tunnel_log
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let app = build_router(Arc::clone(&self.state))
             .into_make_service_with_connect_info::<SocketAddr>();
@@ -707,6 +755,7 @@ impl HostRuntime {
             started_at_ms: if running { inner.started_at_ms } else { None },
             stopped_by_idle: self.stopped_by_idle.load(Ordering::Relaxed),
             guard_warning: inner.guard_warning,
+            tunnel_error: self.tunnel_error(),
         }
     }
 
@@ -734,6 +783,30 @@ impl HostRuntime {
         }
     }
 
+    fn tunnel_error(&self) -> Option<String> {
+        match self.tunnel_state() {
+            TunnelState::Failed | TunnelState::Exited => {
+                let guard = self
+                    .tunnel_log
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                guard.back().cloned()
+            }
+            _ => None,
+        }
+    }
+
+    fn note_tunnel_line(&self, line: String) {
+        let mut guard = self
+            .tunnel_log
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        guard.push_back(line);
+        while guard.len() > 8 {
+            guard.pop_front();
+        }
+    }
+
     fn spawn_cloudflared(&self) {
         let token = match self.state.tunnel_token_value() {
             Some(token) => token,
@@ -742,26 +815,59 @@ impl HostRuntime {
         let binary = match locate_cloudflared() {
             Some(binary) => binary,
             None => {
+                self.note_tunnel_line("cloudflared nicht gefunden".to_string());
                 self.tunnel_failed.store(true, Ordering::Relaxed);
                 return;
             }
         };
-        let child = Command::new(&binary)
-            .args(["tunnel", "run", "--no-autoupdate"])
-            .env("TUNNEL_TOKEN", token)
+        let mut command = Command::new(&binary);
+        command
+            .args(cloudflared_args())
+            .env("TUNNEL_TOKEN", &token)
+            .env("NO_AUTOUPDATE", "true")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        match child {
-            Ok(child) => {
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        match command.spawn() {
+            Ok(mut child) => {
+                if let Some(stderr) = child.stderr.take() {
+                    let log = Arc::clone(&self.tunnel_log);
+                    let secret = token.clone();
+                    std::thread::spawn(move || {
+                        let reader = BufReader::new(stderr);
+                        for line in reader.lines() {
+                            let line = match line {
+                                Ok(line) => line,
+                                Err(_) => break,
+                            };
+                            let cleaned = sanitize_tunnel_line(&line, &secret);
+                            if cleaned.is_empty() {
+                                continue;
+                            }
+                            let mut guard = log.lock().unwrap_or_else(|error| error.into_inner());
+                            guard.push_back(cleaned);
+                            while guard.len() > 8 {
+                                guard.pop_front();
+                            }
+                        }
+                    });
+                }
                 let mut guard = self
                     .cloudflared
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
                 *guard = Some(child);
             }
-            Err(_) => {
+            Err(error) => {
+                self.note_tunnel_line(sanitize_tunnel_line(
+                    &format!("Start fehlgeschlagen: {}", error),
+                    &token,
+                ));
                 self.tunnel_failed.store(true, Ordering::Relaxed);
             }
         }
@@ -803,16 +909,16 @@ impl HostRuntime {
                     stopped_by_idle.store(true, Ordering::Relaxed);
                     apply_execution_hold(false);
                     {
-                        let mut guard =
-                            cloudflared.lock().unwrap_or_else(|error| error.into_inner());
+                        let mut guard = cloudflared
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
                         if let Some(mut child) = guard.take() {
                             let _ = child.kill();
                             let _ = child.wait();
                         }
                     }
                     let sender = {
-                        let mut guard =
-                            shutdown.lock().unwrap_or_else(|error| error.into_inner());
+                        let mut guard = shutdown.lock().unwrap_or_else(|error| error.into_inner());
                         guard.take()
                     };
                     if let Some(sender) = sender {
@@ -856,8 +962,14 @@ mod tests {
             classify_probe(Some(200), true, true),
             ProbeOutcome::NanaHostRunning
         );
-        assert_eq!(classify_probe(Some(200), false, true), ProbeOutcome::Unknown);
-        assert_eq!(classify_probe(Some(200), true, false), ProbeOutcome::Unknown);
+        assert_eq!(
+            classify_probe(Some(200), false, true),
+            ProbeOutcome::Unknown
+        );
+        assert_eq!(
+            classify_probe(Some(200), true, false),
+            ProbeOutcome::Unknown
+        );
         assert_eq!(classify_probe(Some(502), false, false), ProbeOutcome::Clear);
         assert_eq!(classify_probe(Some(530), false, false), ProbeOutcome::Clear);
         assert_eq!(classify_probe(Some(404), false, false), ProbeOutcome::Clear);
@@ -874,7 +986,10 @@ mod tests {
             start_decision(ProbeOutcome::NanaHostRunning, true),
             StartDecision::AllowWithWarning
         );
-        assert_eq!(start_decision(ProbeOutcome::Clear, false), StartDecision::Allow);
+        assert_eq!(
+            start_decision(ProbeOutcome::Clear, false),
+            StartDecision::Allow
+        );
         assert_eq!(
             start_decision(ProbeOutcome::Unknown, false),
             StartDecision::AllowWithWarning
@@ -888,6 +1003,18 @@ mod tests {
         assert!(!valid_tunnel_token("has space in the token value!!"));
         assert!(!valid_tunnel_token(""));
         assert!(!valid_tunnel_token(&"a".repeat(4097)));
+    }
+
+    #[test]
+    fn cloudflared_flag_order() {
+        assert_eq!(cloudflared_args(), ["tunnel", "--no-autoupdate", "run"]);
+    }
+
+    #[test]
+    fn tunnel_line_sanitizes_token() {
+        let line = sanitize_tunnel_line("  failed token=SECRETVALUE here  ", "SECRETVALUE");
+        assert_eq!(line, "failed token=*** here");
+        assert_eq!(sanitize_tunnel_line(&"x".repeat(300), "").len(), 243);
     }
 
     #[test]
